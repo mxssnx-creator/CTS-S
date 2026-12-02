@@ -14,8 +14,10 @@ export const LIVE_PATHS = [
   "/openApi/swap/v2/quote/depth",
   "/openApi/swap/v2/quote/trades",
   "/openApi/swap/v2/quote/premiumIndex",
+  "/openApi/swap/v2/quote/contracts",
   "/openApi/swap/v3/quote/klines",
   "/openApi/swap/v2/user/balance",
+  "/openApi/swap/v2/user/positions",
   "/openApi/swap/v2/trade/order",
   "/openApi/swap/v2/trade/allOpenOrders",
 ] as const;

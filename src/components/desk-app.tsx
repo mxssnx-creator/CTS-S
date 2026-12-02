@@ -2,10 +2,10 @@ import { useEffect, useState } from "react";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, YAxis } from "recharts";
 import { Activity, Lock, Octagon, Radio, Shield } from "lucide-react";
 import { deskAct, getDesk } from "@/lib/desk/api";
-import { PASS_HASH } from "@/lib/desk/settings";
-import type { DeskSnapshot, TestRow } from "@/lib/desk/types";
+import { PASS_HASH, RISK_SLIDERS, formatSlider, type SliderSpec } from "@/lib/desk/settings";
+import type { DeskSnapshot, Settings, SimReport, TestRow } from "@/lib/desk/types";
 
-type Tab = "book" | "risk" | "lessons" | "report" | "keys";
+type Tab = "book" | "risk" | "lessons" | "report" | "sim" | "keys";
 
 async function sha256(text: string): Promise<string> {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -23,6 +23,8 @@ export function DeskApp() {
   const [say, setSay] = useState("");
   const [tests, setTests] = useState<TestRow[] | null>(null);
   const [report, setReport] = useState("");
+  const [sim, setSim] = useState<SimReport | null>(null);
+  const [simBusy, setSimBusy] = useState(false);
   const [arm, setArm] = useState(false);
   const [phrase, setPhrase] = useState("");
   const [restart, setRestart] = useState("");
@@ -56,11 +58,19 @@ export function DeskApp() {
   }, []);
 
   async function run(kind: string, extra: Record<string, unknown> = {}) {
-    const res = await deskAct({ data: { kind, ...extra } });
-    setSay(res.say);
-    if (res.snapshot) setSnap(res.snapshot);
-    if (res.tests) setTests(res.tests);
-    if (res.report) setReport(res.report);
+    if (kind === "sim") setSimBusy(true);
+    try {
+      const res = await deskAct({ data: { kind, ...extra } });
+      setSay(res.say);
+      if (res.snapshot) setSnap(res.snapshot);
+      if (res.tests) setTests(res.tests);
+      if (res.report) setReport(res.report);
+      if (res.sim) setSim(res.sim);
+    } catch (e) {
+      setSay(e instanceof Error ? e.message : "desk action failed");
+    } finally {
+      if (kind === "sim") setSimBusy(false);
+    }
   }
 
   async function unlock(value: string) {
@@ -255,7 +265,7 @@ export function DeskApp() {
                     {snap.positions.map((p) => (
                       <li key={p.id} className="flex flex-wrap items-baseline justify-between gap-2 px-3 py-3 font-mono text-xs">
                         <span>
-                          {p.venue.toUpperCase()} {p.base} {p.side} · qty {fmtQty(p.qty)}
+                          {p.venue.toUpperCase()} {p.base} {p.side} · {p.tag || "tape"} · qty {fmtQty(p.qty)}
                         </span>
                         <span className={p.upnl >= 0 ? "text-up" : "text-down"}>{signed(p.upnl)}</span>
                         <span className="w-full text-muted">
@@ -300,6 +310,7 @@ export function DeskApp() {
                   ["book", "Book"],
                   ["risk", "Risk"],
                   ["lessons", "Lessons"],
+                  ["sim", "Sim"],
                   ["report", "Report"],
                   ["keys", "Keys"],
                 ] as const
@@ -353,6 +364,15 @@ export function DeskApp() {
                   </ul>
                 )}
               </section>
+            ) : null}
+
+            {tab === "sim" ? (
+              <SimPanel
+                sim={sim}
+                busy={simBusy}
+                settings={snap.settings}
+                onRun={(values) => void run("sim", { values })}
+              />
             ) : null}
 
             {tab === "report" ? (
@@ -469,49 +489,53 @@ function KillBar({ arm, setArm, onKill }: { arm: boolean; setArm: (v: boolean) =
   );
 }
 
-function RiskPanel({ snap, onSave }: { snap: DeskSnapshot; onSave: (values: Record<string, number>) => void }) {
-  const s = snap.settings;
-  const [form, setForm] = useState({
-    maxPerTrade: s.maxPerTrade,
-    maxOpen: s.maxOpen,
-    stopLoss: s.stopLoss,
-    leverage: s.leverage,
-    dailyLossLimit: s.dailyLossLimit,
-    paperEquity: s.paperEquity,
-  });
+function RiskPanel({ snap, onSave }: { snap: DeskSnapshot; onSave: (values: Settings) => void }) {
+  const [form, setForm] = useState<Settings>({ ...snap.settings });
+  const set = (k: keyof Settings, n: number) => setForm({ ...form, [k]: n });
+  const groups = ["Universe", "Windows", "Risk", "Costs"] as const;
   return (
     <form
-      className="grid gap-3 rounded-lg border border-line bg-panel p-3 sm:grid-cols-2"
+      className="flex flex-col gap-4 rounded-lg border border-line bg-panel p-3"
       onSubmit={(e) => {
         e.preventDefault();
         onSave(form);
       }}
     >
-      <Field label="Max per trade" value={form.maxPerTrade} onChange={(n) => setForm({ ...form, maxPerTrade: n })} />
-      <Field label="Max open" value={form.maxOpen} onChange={(n) => setForm({ ...form, maxOpen: n })} />
-      <Field label="Stop loss" value={form.stopLoss} onChange={(n) => setForm({ ...form, stopLoss: n })} />
-      <Field label="Leverage" value={form.leverage} onChange={(n) => setForm({ ...form, leverage: n })} />
-      <Field label="Daily loss limit" value={form.dailyLossLimit} onChange={(n) => setForm({ ...form, dailyLossLimit: n })} />
-      <Field label="Paper equity" value={form.paperEquity} onChange={(n) => setForm({ ...form, paperEquity: n })} />
-      <button className="h-11 rounded-lg bg-up font-semibold text-bg sm:col-span-2" type="submit">
-        Save risk numbers
+      {groups.map((group) => (
+        <fieldset key={group} className="grid gap-3 sm:grid-cols-2">
+          <legend className="mb-1 text-sm font-medium text-fg">{group}</legend>
+          {RISK_SLIDERS.filter((spec) => spec.group === group).map((spec) => (
+            <SliderField key={spec.key} spec={spec} value={form[spec.key]} onChange={(n) => set(spec.key, n)} />
+          ))}
+        </fieldset>
+      ))}
+      <button className="h-11 rounded-lg bg-up font-semibold text-bg" type="submit">
+        Save settings
       </button>
-      <p className="text-xs text-muted sm:col-span-2">
-        Numbers cannot be loosened past the hard caps. Leverage cannot be raised from here. Agents never write this file.
+      <p className="text-xs leading-relaxed text-muted">
+        Sliders stop at the new ceilings. Forced symbols BTC ETH SOL DOGE XRP SUI AVAX LINK always stay. Extras fill up to the symbol count,
+        default 20, max 48, ordered by 1h price distance. BingX book 0 is the real account. Book 1, the default, is the x02 simulated account. Trail 0 is off, 1 fixed, 2 dynamic, 3 both. The sim uses the windows, the symbol count, and the order. The live scan uses the same symbol count. Bybit quotes stay on the eight majors.
       </p>
     </form>
   );
 }
 
-function Field({ label, value, onChange }: { label: string; value: number; onChange: (n: number) => void }) {
+function SliderField({ spec, value, onChange }: { spec: SliderSpec; value: number; onChange: (n: number) => void }) {
+  const shown = Number.isFinite(value) ? value : spec.min;
   return (
     <label className="flex flex-col gap-1 text-xs text-muted">
-      {label}
+      <span className="flex items-center justify-between gap-3">
+        <span>{spec.label}</span>
+        <span className="font-mono text-sm text-fg">{formatSlider(spec, shown)}</span>
+      </span>
       <input
-        className="h-11 rounded-lg border border-line bg-bg px-3 font-mono text-sm text-fg"
-        value={String(value)}
+        type="range"
+        min={spec.min}
+        max={spec.max}
+        step={spec.step}
+        value={shown}
+        aria-label={spec.label}
         onChange={(e) => onChange(Number(e.target.value))}
-        inputMode="decimal"
       />
     </label>
   );
@@ -535,6 +559,7 @@ function KeysPanel(props: {
     <section className="flex flex-col gap-4 rounded-lg border border-line bg-panel p-3 text-sm">
       <p className="text-muted">
         Keys stay in server memory for this process only. The desk has no withdraw call. If a key can withdraw, delete it on the exchange.
+        Signed BingX orders follow the BingX book slider. The default is x02, the simulated book, so a stored key does not touch the real account.
         Live also needs 3 clean paper nights and the exact phrase.
       </p>
       <form
@@ -600,6 +625,191 @@ function KeysPanel(props: {
             Restart in paper
           </button>
         </form>
+      ) : null}
+    </section>
+  );
+}
+
+function showPf(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return "—";
+  if (n >= 99) return "99+";
+  return n.toFixed(2);
+}
+
+const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "longN", "shortN", "lastN", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
+
+function SimPanel({
+  sim,
+  busy,
+  settings,
+  onRun,
+}: {
+  sim: SimReport | null;
+  busy: boolean;
+  settings: Settings;
+  onRun: (values: Settings) => void;
+}) {
+  const [form, setForm] = useState<Settings>({ ...settings });
+  const specs = RISK_SLIDERS.filter((spec) => (SIM_KEYS as readonly string[]).includes(spec.key));
+  return (
+    <section className="flex flex-col gap-3">
+      <div className="rounded-lg border border-line bg-panel p-3 text-sm leading-relaxed">
+        <p>
+          BingX 30-minute candles, plus a few days of 1-minute history scored every minute on 1 and 5 minutes. 15-minute and 30-minute books use three times that pre-history and stop at the same forward clock. Neutral profit factor is 1.00. A lane needs the recent half above 1.35 and the gated slice above 1.25. Among those, a busier book outranks a hotter one with only a few closes. Axis volume, default 0.42, keeps at least 68% of the sleeve. RSI momentum, parabolic SAR, trend efficiency, breakout continuation, breakout retest and MACD come from the other CTS books. A faster bar enters only when the closed higher timeframe agrees. The lane is chosen on pre-history, never on the forward window. The live desk scans the same symbol count, up to 48. Signed orders default to the x02 simulated book.
+        </p>
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          {specs.map((spec) => (
+            <SliderField
+              key={spec.key}
+              spec={spec}
+              value={form[spec.key]}
+              onChange={(n) => setForm({ ...form, [spec.key]: n })}
+            />
+          ))}
+        </div>
+        <button
+          className="mt-3 h-11 rounded-lg bg-up px-4 font-semibold text-bg disabled:opacity-60"
+          type="button"
+          onClick={() => onRun(form)}
+          disabled={busy}
+        >
+          {busy ? "Reading candles…" : sim ? "Run the sim again" : "Run the multi-day sim"}
+        </button>
+      </div>
+      {sim ? (
+        <>
+          <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+            <Stat label="Forward net" value={signed(sim.book.net)} tone={sim.book.net >= 0 ? "up" : "down"} sub={sim.book.mode} />
+            <Stat label="Profit factor" value={showPf(sim.book.pf)} sub={sim.book.trades ? `${sim.book.wins} won · ${sim.book.losses} lost · 1.00 is breakeven` : "no closes · 1.00 would be breakeven"} />
+            <Stat
+              label="Hourly"
+              value={sim.book.hours ? `${sim.book.winHours}/${sim.book.hours}` : "none"}
+              tone={sim.book.hours && sim.book.winHours * 2 >= sim.book.hours ? "up" : "down"}
+              sub={sim.book.hours ? `${Math.round((sim.book.winHours / sim.book.hours) * 100)}% of hours green` : "no close in an hour"}
+            />
+            <Stat label="Drawdown" value={money(sim.book.maxDd)} sub={`${sim.book.trades} closes`} />
+          </div>
+          <p className="text-xs text-muted">{sim.headline}</p>
+          <div className="h-36 rounded-lg border border-line bg-panel p-2">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={sim.equity}>
+                <YAxis hide domain={["auto", "auto"]} />
+                <Tooltip
+                  contentStyle={{
+                    background: "var(--color-panel)",
+                    border: "1px solid var(--color-line)",
+                    borderRadius: 8,
+                    color: "var(--color-fg)",
+                  }}
+                  labelFormatter={(v) => (typeof v === "number" ? new Date(v).toISOString().slice(5, 16) + "Z" : "")}
+                  formatter={(v) => [typeof v === "number" ? money(v) : "unknown", "equity"]}
+                />
+                <Area type="monotone" dataKey="e" stroke="var(--color-up)" fill="var(--color-up)" fillOpacity={0.15} strokeWidth={2} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div className="rounded-lg border border-line bg-panel p-3 text-xs leading-relaxed text-muted">
+              <p className="mb-2 text-sm text-fg">Baseline vs coordinated</p>
+              <p>
+                Ungated mom {money(sim.baseline.net)} · PF {showPf(sim.baseline.pf)} · hours {sim.baseline.winHours}/{sim.baseline.hours} ·{" "}
+                {sim.baseline.trades} trades
+              </p>
+              <p className="mt-1">
+                Coordinated{" "}
+                {sim.coordinated
+                  ? `${money(sim.coordinated.net)} · PF ${showPf(sim.coordinated.pf)} · hours ${sim.coordinated.winHours}/${sim.coordinated.hours} · ${sim.coordinated.trades} trades`
+                  : "no gate passed validation"}
+              </p>
+              {sim.gate ? (
+                <p className="mt-1">
+                  Chosen on validation only: long {sim.gate.longN}, short {sim.gate.shortN}, last {sim.gate.lastN}, pos windows {sim.gate.posNeed}
+                  /4, min PF {sim.gate.minPf}, trail {sim.gate.trail}. Val PF {showPf(sim.gate.valPf)} · {money(sim.gate.valNet)}.
+                </p>
+              ) : null}
+              <p className="mt-1">
+                {sim.processed} lanes processed. {sim.rank}
+              </p>
+            </div>
+            <div className="overflow-x-auto rounded-lg border border-line">
+              <table className="w-full min-w-[18rem] text-left text-xs">
+                <thead className="bg-panel-2 text-muted">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">UTC</th>
+                    <th className="px-3 py-2 font-medium">Trades</th>
+                    <th className="px-3 py-2 font-medium">Net</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sim.hours.length === 0 ? (
+                    <tr>
+                      <td className="px-3 py-3 text-muted" colSpan={3}>
+                        No closed hour in the forward book.
+                      </td>
+                    </tr>
+                  ) : null}
+                  {sim.hours.map((h) => (
+                    <tr key={h.hour} className="border-t border-line font-mono">
+                      <td className="px-3 py-2">{String(h.hour).padStart(2, "0")}</td>
+                      <td className="px-3 py-2">{h.trades}</td>
+                      <td className={`px-3 py-2 ${h.net >= 0 ? "text-up" : "text-down"}`}>{signed(h.net)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div className="overflow-x-auto rounded-lg border border-line">
+            <table className="w-full min-w-[40rem] text-left text-xs">
+              <thead className="bg-panel-2 text-muted">
+                <tr>
+                  <th className="px-3 py-2 font-medium">Lane</th>
+                  <th className="px-3 py-2 font-medium">Pre PF</th>
+                  <th className="px-3 py-2 font-medium">Pre net</th>
+                  <th className="px-3 py-2 font-medium">Fwd PF</th>
+                  <th className="px-3 py-2 font-medium">Fwd net</th>
+                  <th className="px-3 py-2 font-medium">Stages</th>
+                  <th className="px-3 py-2 font-medium">Axis L/S/N</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sim.lanes.map((l) => (
+                  <tr key={l.id} className="border-t border-line font-mono">
+                    <td className="px-3 py-2 text-fg">{l.id}</td>
+                    <td className="px-3 py-2">{showPf(l.prePf)}</td>
+                    <td className={`px-3 py-2 ${l.preNet >= 0 ? "text-up" : "text-down"}`}>{signed(l.preNet)}</td>
+                    <td className="px-3 py-2">{l.fwdTrades ? showPf(l.fwdPf) : "—"}</td>
+                    <td className={`px-3 py-2 ${l.fwdNet >= 0 ? "text-up" : "text-down"}`}>{l.fwdTrades ? signed(l.fwdNet) : "—"}</td>
+                    <td className="px-3 py-2">{l.stages}</td>
+                    <td className="px-3 py-2">
+                      {showPf(l.axisLongPf)}/{showPf(l.axisShortPf)}/{showPf(l.axisLastPf)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="rounded-lg border border-line bg-panel">
+            <h2 className="border-b border-line px-3 py-2 text-sm font-medium">Forward stages and fills</h2>
+            <ul className="max-h-64 overflow-auto px-3 py-2 font-mono text-xs leading-relaxed">
+              {sim.stages.slice(-12).map((s, i) => (
+                <li key={`${s.ts}-${s.lane}-${i}`} className="text-muted">
+                  {new Date(s.ts).toISOString().slice(5, 16)}Z {s.lane} {s.pf === null ? "flat" : `PF ${showPf(s.pf)}`} {s.pos}
+                </li>
+              ))}
+              {sim.fills.slice(-8).map((f, i) => (
+                <li key={`${f.exitTs}-${f.base}-${f.side}-${i}`} className={f.net >= 0 ? "text-up" : "text-down"}>
+                  {new Date(f.exitTs).toISOString().slice(5, 16)}Z {f.base} {f.side} {signed(f.net)} {f.reason}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <ul className="list-disc pl-5 text-xs leading-relaxed text-muted">
+            {sim.notes.map((n) => (
+              <li key={n}>{n}</li>
+            ))}
+          </ul>
+        </>
       ) : null}
     </section>
   );

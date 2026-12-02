@@ -1,9 +1,11 @@
-import type { Settings } from "./types";
+import type { Settings, VenueId } from "./types";
+import { positionCostRate, snapStep } from "./coords";
+import { RANK_LABELS } from "./universe";
 
 /** Hard constants. Agents never write this object. Lessons can only tighten checks. */
 export const DEFAULT_SETTINGS: Settings = {
   maxPerTrade: 0.35,
-  maxOpen: 3,
+  maxOpen: 4,
   stopLoss: 0.05,
   tp1: 0.25,
   tp2: 0.6,
@@ -24,6 +26,32 @@ export const DEFAULT_SETTINGS: Settings = {
   maxSpreadBps: 8,
   gate: 0.72,
   holdMin: 6,
+  bingxTaker: 0.0005,
+  bingxMaker: 0.0002,
+  bybitTaker: 0.00055,
+  bybitMaker: 0.0002,
+  slipOfFees: 0.2,
+  minPf: 1.15,
+  pfOrderRatio: 4,
+  volumeRatio: 0.12,
+  axisVolume: 0.42,
+  minDistMult: 2.5,
+  longN: 20,
+  shortN: 12,
+  lastN: 3,
+  axisCont: 5,
+  axisPause: 3,
+  trailMode: 3,
+  trailDyn: 0.4,
+  batchSize: 2,
+  tp1Frac: 0.34,
+  tp2Frac: 0.33,
+  arbMinBps: 12,
+  symbolCount: 20,
+  rankMode: 0,
+  forwardDays: 7,
+  posNeed: 3,
+  bingxEnv: 1,
 };
 
 export const FEE_RATE: Record<"bybit" | "bingx", number> = {
@@ -36,30 +64,132 @@ export const PASS_HASH = "e703f69855bb6b6e47158d174ed7e752f169c50222b16ff015f63d
 export const SETTING_KEYS = Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[];
 
 export function clampSettings(next: Settings): Settings {
-  const s = { ...next };
-  s.maxPerTrade = clamp(s.maxPerTrade, 0.01, 0.35);
-  s.maxOpen = Math.round(clamp(s.maxOpen, 1, 3));
-  s.stopLoss = clamp(s.stopLoss, 0.005, 0.05);
-  s.tp1 = clamp(s.tp1, 0.05, 0.25);
-  s.tp2 = clamp(s.tp2, s.tp1, 0.6);
-  s.tp3 = clamp(s.tp3, s.tp2, 1.2);
-  s.maxSlippage = clamp(s.maxSlippage, 0.002, 0.02);
-  s.cancelUnfilledS = Math.round(clamp(s.cancelUnfilledS, 1, 3));
-  s.dailyLossLimit = clamp(s.dailyLossLimit, 0.02, 0.15);
-  s.lossStreakPause = Math.round(clamp(s.lossStreakPause, 2, 3));
-  s.pauseMin = Math.round(clamp(s.pauseMin, 30, 180));
-  s.echoMaxWeight = clamp(s.echoMaxWeight, 0, 0.15);
-  s.leverage = Math.round(clamp(s.leverage, 1, 5));
+  const s = { ...DEFAULT_SETTINGS, ...next };
+  s.maxPerTrade = clamp(s.maxPerTrade, 0.01, 0.5);
+  s.maxOpen = Math.round(clamp(s.maxOpen, 1, 8));
+  s.stopLoss = clamp(s.stopLoss, 0.005, 0.12);
+  s.tp1 = clamp(s.tp1, 0.05, 0.4);
+  s.tp2 = clamp(s.tp2, s.tp1, 1);
+  s.tp3 = clamp(s.tp3, s.tp2, 2);
+  s.maxSlippage = clamp(s.maxSlippage, 0.002, 0.04);
+  s.cancelUnfilledS = Math.round(clamp(s.cancelUnfilledS, 1, 12));
+  s.dailyLossLimit = clamp(s.dailyLossLimit, 0.02, 0.25);
+  s.lossStreakPause = Math.round(clamp(s.lossStreakPause, 2, 6));
+  s.pauseMin = Math.round(clamp(s.pauseMin, 10, 240));
+  s.echoMaxWeight = clamp(s.echoMaxWeight, 0, 0.3);
+  s.leverage = Math.round(clamp(s.leverage, 1, 10));
   s.paperEquity = clamp(s.paperEquity, 100, 1_000_000);
-  s.carefulCap = clamp(s.carefulCap, 0.05, 0.15);
-  s.blindExitS = Math.round(clamp(s.blindExitS, 2, 5));
-  s.maxSpreadBps = clamp(s.maxSpreadBps, 2, 8);
-  s.gate = clamp(s.gate, 0.72, 0.9);
-  s.holdMin = clamp(s.holdMin, 1, 30);
+  s.carefulCap = clamp(s.carefulCap, 0.05, 0.35);
+  s.blindExitS = Math.round(clamp(s.blindExitS, 2, 15));
+  s.maxSpreadBps = clamp(s.maxSpreadBps, 2, 20);
+  s.gate = clamp(s.gate, 0.5, 0.95);
+  s.holdMin = clamp(s.holdMin, 1, 48);
+  s.bingxTaker = clamp(s.bingxTaker, 0.0001, 0.001);
+  s.bingxMaker = clamp(s.bingxMaker, 0, 0.0006);
+  s.bybitTaker = clamp(s.bybitTaker, 0.0001, 0.001);
+  s.bybitMaker = clamp(s.bybitMaker, 0, 0.0006);
+  s.slipOfFees = clamp(s.slipOfFees, 0, 0.5);
+  s.minPf = clamp(s.minPf, 1.01, 2.5);
+  s.pfOrderRatio = snapStep(clamp(s.pfOrderRatio, 1, 10), 1, 10, 1);
+  s.volumeRatio = clamp(s.volumeRatio, 0, 0.6);
+  s.axisVolume = clamp(s.axisVolume, 0.2, 0.6);
+  s.minDistMult = clamp(s.minDistMult, 1.2, 8);
+  s.longN = snapStep(s.longN, 8, 48, 4);
+  s.shortN = snapStep(s.shortN, 4, 36, 4);
+  s.lastN = snapStep(s.lastN, 1, 6, 1);
+  s.axisCont = Math.round(clamp(s.axisCont, 1, 12));
+  s.axisPause = Math.round(clamp(s.axisPause, 1, 12));
+  s.trailMode = Math.round(clamp(s.trailMode, 0, 3));
+  s.trailDyn = snapStep(clamp(s.trailDyn, 0.1, 0.8), 0.1, 0.8, 0.1);
+  s.batchSize = Math.round(clamp(s.batchSize, 1, 8));
+  s.tp1Frac = clamp(s.tp1Frac, 0.2, 0.5);
+  s.tp2Frac = clamp(s.tp2Frac, 0.2, 0.5);
+  s.arbMinBps = clamp(s.arbMinBps, 4, 80);
+  s.symbolCount = Math.round(clamp(s.symbolCount, 8, 48));
+  s.rankMode = Math.round(clamp(s.rankMode, 0, 3));
+  s.forwardDays = Math.round(clamp(s.forwardDays, 3, 14));
+  s.posNeed = Math.round(clamp(s.posNeed, 2, 4));
+  s.bingxEnv = Math.round(clamp(s.bingxEnv, 0, 1));
   return s;
+}
+
+export function venueCost(s: Settings, venue: VenueId): { taker: number; maker: number; slip: number; roundTrip: number } {
+  const taker = venue === "bingx" ? s.bingxTaker : s.bybitTaker;
+  const maker = venue === "bingx" ? s.bingxMaker : s.bybitMaker;
+  const roundTrip = positionCostRate(taker, maker, s.slipOfFees);
+  return { taker, maker, slip: roundTrip - taker - maker, roundTrip };
 }
 
 function clamp(n: number, lo: number, hi: number): number {
   if (!Number.isFinite(n)) return lo;
   return Math.min(hi, Math.max(lo, n));
+}
+
+export interface SliderSpec {
+  key: keyof Settings;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  digits: number;
+  group: "Risk" | "Windows" | "Universe" | "Costs";
+}
+
+function slider(key: keyof Settings, label: string, min: number, max: number, step: number, digits: number, group: SliderSpec["group"]): SliderSpec {
+  return { key, label, min, max, step, digits, group };
+}
+
+export const RISK_SLIDERS: SliderSpec[] = [
+  slider("maxPerTrade", "Max per trade", 0.01, 0.5, 0.01, 2, "Risk"),
+  slider("maxOpen", "Max open", 1, 8, 1, 0, "Risk"),
+  slider("stopLoss", "Stop loss", 0.005, 0.12, 0.005, 3, "Risk"),
+  slider("leverage", "Leverage", 1, 10, 1, 0, "Risk"),
+  slider("dailyLossLimit", "Daily loss limit", 0.02, 0.25, 0.01, 2, "Risk"),
+  slider("paperEquity", "Paper equity", 1000, 100000, 1000, 0, "Risk"),
+  slider("lossStreakPause", "Loss streak pause", 2, 6, 1, 0, "Risk"),
+  slider("pauseMin", "Pause minutes", 10, 240, 10, 0, "Risk"),
+  slider("echoMaxWeight", "Echo max weight", 0, 0.3, 0.01, 2, "Risk"),
+  slider("carefulCap", "Careful size cap", 0.05, 0.35, 0.01, 2, "Risk"),
+  slider("gate", "Quality gate", 0.5, 0.95, 0.01, 2, "Risk"),
+  slider("maxSpreadBps", "Max spread bps", 2, 20, 1, 0, "Risk"),
+  slider("axisCont", "Axis count cap", 1, 12, 1, 0, "Risk"),
+  slider("axisVolume", "Axis volume", 0.2, 0.6, 0.02, 2, "Risk"),
+  slider("axisPause", "Axis pause", 1, 12, 1, 0, "Risk"),
+  slider("batchSize", "Batch size", 1, 8, 1, 0, "Risk"),
+  slider("tp1", "Take profit 1", 0.05, 0.4, 0.01, 2, "Risk"),
+  slider("tp2", "Take profit 2", 0.1, 1, 0.01, 2, "Risk"),
+  slider("tp3", "Take profit 3", 0.2, 2, 0.05, 2, "Risk"),
+  slider("tp1Frac", "TP1 fraction", 0.2, 0.5, 0.01, 2, "Risk"),
+  slider("tp2Frac", "TP2 fraction", 0.2, 0.5, 0.01, 2, "Risk"),
+  slider("holdMin", "Hold minutes", 1, 48, 1, 0, "Risk"),
+  slider("blindExitS", "Blind exit seconds", 2, 15, 1, 0, "Risk"),
+  slider("cancelUnfilledS", "Cancel unfilled seconds", 1, 12, 1, 0, "Risk"),
+  slider("maxSlippage", "Max slippage", 0.002, 0.04, 0.002, 3, "Risk"),
+  slider("longN", "Long window", 8, 48, 4, 0, "Windows"),
+  slider("shortN", "Short window", 4, 36, 4, 0, "Windows"),
+  slider("lastN", "Last window", 1, 6, 1, 0, "Windows"),
+  slider("posNeed", "Last 1–4 windows that must pass", 2, 4, 1, 0, "Windows"),
+  slider("minPf", "Min profit factor", 1.01, 2.5, 0.01, 2, "Windows"),
+  slider("pfOrderRatio", "PF / orders ratio", 1, 10, 1, 0, "Windows"),
+  slider("trailMode", "Trail mode 0–3", 0, 3, 1, 0, "Windows"),
+  slider("trailDyn", "Dynamic trail", 0.1, 0.8, 0.1, 1, "Windows"),
+  slider("minDistMult", "Min distance × cost", 1.2, 8, 0.1, 1, "Windows"),
+  slider("symbolCount", "Symbols", 8, 48, 1, 0, "Universe"),
+  slider("rankMode", "Order symbols by", 0, 3, 1, 0, "Universe"),
+  slider("bingxEnv", "BingX book", 0, 1, 1, 0, "Universe"),
+  slider("forwardDays", "Forward days", 3, 14, 1, 0, "Universe"),
+  slider("volumeRatio", "Volume ratio", 0, 0.6, 0.01, 2, "Universe"),
+  slider("slipOfFees", "Slippage of fees", 0, 0.5, 0.01, 2, "Costs"),
+  slider("bingxTaker", "BingX taker", 0.0001, 0.001, 0.0001, 4, "Costs"),
+  slider("bingxMaker", "BingX maker", 0, 0.0006, 0.0001, 4, "Costs"),
+  slider("bybitTaker", "Bybit taker", 0.0001, 0.001, 0.0001, 4, "Costs"),
+  slider("bybitMaker", "Bybit maker", 0, 0.0006, 0.0001, 4, "Costs"),
+  slider("arbMinBps", "Arb min bps", 4, 80, 1, 0, "Costs"),
+];
+
+export function formatSlider(spec: SliderSpec, value: number): string {
+  if (spec.key === "rankMode") return RANK_LABELS[Math.round(value)] ?? RANK_LABELS[0];
+  if (spec.key === "bingxEnv") return Math.round(value) >= 1 ? "x02 simulated" : "real BingX";
+  if (spec.digits === 0) return String(Math.round(value));
+  return value.toFixed(spec.digits);
 }
