@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { barExit, buildMarket, precomputePosCounts, profitFactor, runMtfPack, runSim, type Candle } from "./sim.ts";
+import { resampleCandles } from "./indications.ts";
+
+test("profit factor", () => {
+  assert.equal(profitFactor([1, -1]), 1);
+  assert.equal(profitFactor([3, -1, 2]), 5);
+  assert.equal(profitFactor([]), null);
+  assert.equal(profitFactor([-1, -2]), 0);
+  assert.equal(profitFactor([1, 2]), Number.POSITIVE_INFINITY);
+});
+
+test("stop is filled when a bar hits both sides", () => {
+  const long = barExit("long", 100, 110, 90, 95, 105);
+  assert.equal(long?.reason, "stop");
+  assert.equal(long?.price, 95);
+  const gap = barExit("long", 94, 110, 90, 95, 105);
+  assert.equal(gap?.price, 94);
+  const tp = barExit("long", 100, 106, 99, 95, 105);
+  assert.equal(tp?.reason, "tp");
+  const short = barExit("short", 100, 110, 90, 105, 95);
+  assert.equal(short?.reason, "stop");
+  assert.equal(short?.price, 105);
+});
+
+test("last 1 to 4 windows are independent", () => {
+  const wins = precomputePosCounts([1, 1, 1, 1, 1]);
+  assert.equal(wins[5], 4);
+  assert.equal(wins[3], 0);
+  const losses = precomputePosCounts([-1, -1, -1, -1, -1]);
+  assert.equal(losses[5], 0);
+});
+
+test("pre-history features do not read the future", () => {
+  const n = 220;
+  const series = [walk(n, 0.002, 100), walk(n, 0.0018, 50)];
+  const a = buildMarket(["BTC", "ETH"], series);
+  const future = series.map((row) => row.map((bar) => ({ ...bar })));
+  future[0]![200] = { ...future[0]![200]!, o: 1, h: 1, l: 1, c: 1 };
+  const b = buildMarket(["BTC", "ETH"], future);
+  assert.equal(a.ret[8]![0]![120], b.ret[8]![0]![120]);
+  assert.equal(a.atr[0]![119], b.atr[0]![119]);
+  const past = series.map((row) => row.map((bar) => ({ ...bar })));
+  const bumped = past[0]![90]!.c * 1.5;
+  past[0]![90] = { ...past[0]![90]!, c: bumped, h: Math.max(past[0]![90]!.h, bumped) };
+  const c = buildMarket(["BTC", "ETH"], past);
+  assert.notEqual(a.atr[0]![119], c.atr[0]![119]);
+});
+
+test("an uptrend forward book is green after costs", () => {
+  const n = 700;
+  const bases = ["BTC", "ETH", "SOL", "DOGE"];
+  const series = bases.map((_, i) => walk(n, 0.002 * (1 + i * 0.04), 100 + i * 20));
+  const report = runSim({ bases, series, intervalMin: 30, forwardDays: 4 });
+  assert.ok(report.baseline.trades > 0, "baseline traded");
+  assert.ok(report.baseline.net > 0, `baseline ${report.baseline.net}`);
+  assert.ok(report.book.trades > 0, report.headline);
+  assert.ok(report.book.net > 0, report.headline);
+  assert.equal(report.bars, n);
+  assert.ok(report.stages.every((s) => s.ts >= report.fwdFromTs));
+  assert.equal(report.lanes.length > 0, true);
+  assert.ok(report.processed >= 8 * 3 * 3 * 3 * 3, `processed ${report.processed}`);
+  assert.ok(report.lanes.some((l) => l.type === "sqz" || l.type === "rel" || report.processed > 600));
+});
+
+test("a longer drift stays green and a chop tape is not forced", () => {
+  const n = 1100;
+  const bases = ["BTC", "ETH", "SOL", "DOGE", "XRP", "SUI"];
+  const drift = bases.map((_, i) => noisy(n, 0.0011 * (1 + i * 0.03), 80 + i * 10, 0.003, i + 3));
+  const up = runSim({ bases, series: drift, intervalMin: 30, forwardDays: 5 });
+  assert.ok(up.book.trades >= 8, up.headline);
+  assert.ok(up.book.net > 0, up.headline);
+  assert.ok(up.book.pf >= 1.2, up.headline);
+  const chop = bases.map((_, i) => noisy(n, 0, 50 + i, 0.01, 20 + i));
+  const flat = runSim({ bases, series: chop, intervalMin: 30, forwardDays: 5 });
+  assert.ok(flat.book.net >= 0, flat.headline);
+});
+
+test("1, 5, 15 and 30 minute packs keep a profit factor above neutral on a drift", () => {
+  const bases = ["BTC", "ETH", "SOL", "DOGE"];
+  const nLong = 10_000;
+  const n = 3200;
+  const full = bases.map((_, i) => noisy(nLong, 0.00045 * (1 + i * 0.02), 100 + i, 0.00015, i + 9, 60_000));
+  const inputOf = (rows: Candle[][]) => ({
+    bases,
+    series: rows.map((bar) => bar.slice(bar.length - n)),
+    intervalMin: 1,
+    forwardDays: 1,
+    minDistMult: 1.5,
+    longFrames: [
+      { intervalMin: 15, bases, series: rows.map((bar) => resampleCandles(bar, 1, 15)) },
+      { intervalMin: 30, bases, series: rows.map((bar) => resampleCandles(bar, 1, 30)) },
+    ],
+  });
+  const pack = runMtfPack(inputOf(full));
+  const pre = (frame: number) => pack.preMs.find((row) => row.frame === frame)?.ms ?? 0;
+  assert.ok(pack.frames.includes(1) && pack.frames.includes(30), pack.note);
+  assert.ok(pre(1) > 0 && pre(15) >= pre(1) * 2.7 && pre(30) >= pre(1) * 2.7, pack.note);
+  assert.ok(pack.n >= 6, pack.note);
+  assert.ok(pack.net > 0, pack.note);
+  assert.ok(pack.pf >= 1.2, pack.note);
+  const crashed = full.map((rows) => rows.map((bar) => ({ ...bar })));
+  const cut = nLong - n + Math.floor(n * 0.72);
+  for (const rows of crashed) {
+    for (let i = cut; i < rows.length; i++) {
+      const bar = rows[i]!;
+      const c = bar.c * 0.2;
+      rows[i] = { ...bar, o: c, h: c, l: c * 0.9, c };
+    }
+  }
+  const again = runMtfPack(inputOf(crashed));
+  assert.equal(again.label, pack.label, "forward prices must not change which lane was selected");
+  const chop = bases.map((_, i) => noisy(nLong, 0, 40 + i, 0.004, 40 + i, 60_000));
+  const flat = runMtfPack(inputOf(chop));
+  assert.ok(flat.net >= 0, flat.note);
+});
+function walk(n: number, step: number, start: number): Candle[] {
+  return noisy(n, step, start, 0, 1);
+}
+
+function noisy(n: number, step: number, start: number, wobble: number, seed: number, barMs = 30 * 60 * 1000): Candle[] {
+  const out: Candle[] = [];
+  let px = start;
+  let s = seed + 1;
+  const t0 = Date.UTC(2026, 0, 1);
+  for (let i = 0; i < n; i++) {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    const noise = (s / 4294967296 - 0.5) * wobble;
+    const o = px;
+    px *= 1 + step + noise;
+    const c = px;
+    const w = Math.abs(c - o) * 0.2;
+    out.push({ t: t0 + i * barMs, o, h: Math.max(o, c) + w, l: Math.min(o, c) - w, c });
+  }
+  return out;
+}

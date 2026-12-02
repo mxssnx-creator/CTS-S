@@ -1,5 +1,6 @@
 export const BASES = ["BTC", "ETH", "SOL", "DOGE", "XRP", "SUI", "AVAX", "LINK"] as const;
-export type Base = (typeof BASES)[number];
+/** Any USDT-perp name. The eight majors in BASES are always kept. */
+export type Base = string;
 export type VenueId = "bybit" | "bingx";
 export type Side = "long" | "short";
 export type Lean = "long" | "short" | "neutral";
@@ -38,6 +39,44 @@ export interface Settings {
   maxSpreadBps: number;
   gate: number;
   holdMin: number;
+  bingxTaker: number;
+  bingxMaker: number;
+  bybitTaker: number;
+  bybitMaker: number;
+  /** Slippage as a fraction of (taker + maker). 0.2 = 20%. */
+  slipOfFees: number;
+  minPf: number;
+  /** 1–10. Default 4 weighs profit factor four times the order-count term. */
+  pfOrderRatio: number;
+  volumeRatio: number;
+  /** Axis sleeve. Default 0.42, above every signal family, so Axis owns the book. */
+  axisVolume: number;
+  minDistMult: number;
+  longN: number;
+  shortN: number;
+  lastN: number;
+  /** Max same-direction positions the axis will add. 1–8. */
+  axisCont: number;
+  /** Losing closes that arm a one-at-a-time cooldown. 1–8. */
+  axisPause: number;
+  /** 0 off, 1 fixed, 2 dynamic, 3 both (independent, side by side). */
+  trailMode: number;
+  /** Dynamic trail extension from the peak. 0.2–0.6, step 0.1. */
+  trailDyn: number;
+  batchSize: number;
+  tp1Frac: number;
+  tp2Frac: number;
+  arbMinBps: number;
+  /** How many symbols the sim and the live scan walk. Forced majors always stay. 8–48, default 20. */
+  symbolCount: number;
+  /** 0 = 1h change, 1 = 24h volume, 2 = 1h volatility, 3 = exchange order. */
+  rankMode: number;
+  /** Forward window of the sim, in days. */
+  forwardDays: number;
+  /** How many of the last-1..4 outcome windows must pass. 2–4. */
+  posNeed: number;
+  /** 0 = real BingX signed host. 1 = x02 simulated (VST). Default 1. */
+  bingxEnv: number;
 }
 
 export interface LessonRule {
@@ -67,6 +106,7 @@ export interface PositionView {
   upnl: number;
   openedTs: number;
   fundingAtEntry: number;
+  tag: string;
 }
 
 export interface AgentView {
@@ -154,10 +194,108 @@ export interface TestRow {
   line: string;
 }
 
+export interface SimStats {
+  trades: number;
+  wins: number;
+  losses: number;
+  pf: number;
+  net: number;
+  winHours: number;
+  hours: number;
+  maxDd: number;
+}
+
+export interface SimLane {
+  id: string;
+  type: string;
+  preTrades: number;
+  prePf: number;
+  preNet: number;
+  fwdTrades: number;
+  fwdPf: number;
+  fwdNet: number;
+  fwdWinHours: number;
+  fwdHours: number;
+  stages: number;
+  axisLongPf: number;
+  axisShortPf: number;
+  axisLastPf: number;
+}
+
+export interface SimHour {
+  hour: number;
+  net: number;
+  trades: number;
+}
+
+export interface SimStage {
+  ts: number;
+  lane: string;
+  pf: number | null;
+  pos: string;
+}
+
+export interface SimFill {
+  entryTs: number;
+  exitTs: number;
+  base: string;
+  side: Side;
+  net: number;
+  reason: string;
+}
+
+export interface SimGate {
+  n: number;
+  minPf: number;
+  stageBars: number;
+  posNeed: number;
+  hourFilter: boolean;
+  hours: number[];
+  valPf: number;
+  valNet: number;
+  valTrades: number;
+  valWinHours: number;
+  valHours: number;
+  longN: number;
+  shortN: number;
+  lastN: number;
+  trail: string;
+  dynRatio: number;
+  pfOrderRatio: number;
+}
+
+export interface SimReport {
+  intervalMin: number;
+  fromTs: number;
+  toTs: number;
+  preFromTs: number;
+  preToTs: number;
+  fwdFromTs: number;
+  bars: number;
+  bases: string[];
+  candidates: number;
+  passed: number;
+  /** Configs that were walked as their own lane. */
+  processed: number;
+  rank: string;
+  baseline: SimStats;
+  coordinated: SimStats | null;
+  book: SimStats & { mode: "baseline" | "coordinated"; label: string };
+  gate: SimGate | null;
+  lanes: SimLane[];
+  equity: { t: number; e: number }[];
+  hours: SimHour[];
+  stages: SimStage[];
+  fills: SimFill[];
+  notes: string[];
+  headline: string;
+}
+
 export interface ActionResult {
   ok: boolean;
   say: string;
   snapshot?: DeskSnapshot;
   tests?: TestRow[];
   report?: string;
+  sim?: SimReport;
 }
