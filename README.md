@@ -1,2 +1,19 @@
 # CTS-S
-Cross-venue BingX and Bybit perpetual desk. Paper first. No withdraw path.
+
+Cross-venue perpetual desk for **BingX** and **Bybit**. Eight agents, one in-memory book, paper by default.
+
+The desk reads live public books. Paper orders walk that book and pay the venue taker fee. Live orders exist only after the exact phrase `go live, max $X` is typed twice, three clean paper days are on the log, and a trade-only key is in memory. There is no withdraw path and no transfer path.
+
+## Agents
+
+HOUND reads trade flow. VAULT blocks a bad or stale book. FLASH is the only agent that sends an order. SHADOW reads large prints on the public tape (it does not have wallet keys). ALARM watches open positions. CASHOUT banks a third at +25%, +60% and +120%. ECHO can add at most 15% to a score and cannot open a trade alone. CHIEF writes the morning report.
+
+## Risk
+
+Hard caps live in `src/lib/desk/settings.ts`. Max 35% of equity per trade, 3 positions, 5% stop placed with the fill, 2% slippage cancel, 15% daily loss kill, 3 losses pause 30 minutes. Agents cannot loosen these. A lesson can only block.
+
+## Venues
+
+BingX symbols are `BTC-USDT`. Bybit symbols are `BTCUSDT`. If Bybit answers HTTP 403 from the host country, that sleeve stays offline and its prices stay `unknown`. The desk does not invent them.
+
+Not financial advice. A stop is not a promise if the book gaps.
