@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { floorToContract, hedgeLeg, orderIdFromText, bingxBookOf, settledBingxFill } from "./venues.server.ts";
+import { floorToContract, hedgeLeg, orderIdFromText, bingxBookOf, bingxMarketOrder, settledBingxFill } from "./venues.server.ts";
 
 test("x02 is the default signed book and hedge legs match the open side", () => {
   assert.equal(bingxBookOf(1), "x02");
@@ -35,4 +35,38 @@ test("signed orders use settled executions instead of requested quantity or rest
   assert.equal(settledBingxFill({ status: "FILLED", avgPrice: "100", executedQty: "2" }, 1), null);
   assert.deepEqual(settledBingxFill({ status: "CANCELED", avgPrice: "101", executedQty: "0.5" }, 1), { qty: 0.5, avgPrice: 101 });
   assert.deepEqual(settledBingxFill({ status: "EXPIRED", executedQty: "0" }, 1), { qty: 0, avgPrice: null });
+});
+
+test("signed adapter polls settlement after one submission and never assumes requested size", async (t) => {
+  const calls: string[] = [];
+  const orderId = "1987654321098765432";
+  let failSubmit = false;
+  t.mock.method(globalThis, "fetch", async (input: string, init?: RequestInit) => {
+    const url = new URL(input);
+    assert.equal(url.host, "open-api-vst.bingx.com");
+    if (url.pathname.endsWith("/quote/contracts")) {
+      calls.push("contracts");
+      return Response.json({ code: 0, data: [{ symbol: "MOCK-USDT", status: 1, size: "0.1", quantityPrecision: 1 }] });
+    }
+    assert.ok(url.pathname.endsWith("/trade/order"));
+    if (init?.method === "POST") {
+      calls.push("submit");
+      assert.equal(url.searchParams.get("quantity"), "1.0");
+      if (failSubmit) throw new Error("mock transport timeout");
+      return Response.json({ code: 0, data: { order: { orderID: orderId, status: "NEW", price: "99" } } });
+    }
+    calls.push("query");
+    assert.equal(url.searchParams.get("orderId"), orderId);
+    return Response.json({ code: 0, data: { order: { status: "CANCELED", executedQty: "0.5", avgPrice: "101" } } });
+  });
+  const params = {
+    keys: { key: "dummy", secret: "dummy" },
+    base: "MOCK", side: "BUY" as const, qty: 1, reduceOnly: false,
+  };
+  assert.deepEqual(await bingxMarketOrder(params), { orderId, qty: 0.5, avgPrice: 101 });
+  assert.deepEqual(calls, ["contracts", "submit", "query"]);
+  failSubmit = true;
+  const uncertain = await bingxMarketOrder(params);
+  assert.deepEqual(uncertain, { error: "mock transport timeout", uncertain: true });
+  assert.deepEqual(calls, ["contracts", "submit", "query", "submit"]);
 });
