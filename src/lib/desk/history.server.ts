@@ -1,4 +1,6 @@
+import { DEFAULT_PREHISTORY_DAYS } from "./evidence.ts";
 import type { Candle } from "./sim.ts";
+import { PACK_MIN_BARS } from "./scan.ts";
 import { BASES, type Base } from "./types.ts";
 import { rankLabel, selectBases, type RankMode, type UniverseRow } from "./universe.ts";
 
@@ -12,13 +14,8 @@ export interface HistoryRequest {
   symbolCount?: number;
   rankMode?: RankMode;
   forwardDays?: number;
+  preHistoryDays?: number;
   includePack?: boolean;
-}
-
-interface Book {
-  base: string;
-  rows: Candle[];
-  forced: boolean;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -149,14 +146,21 @@ async function klines(base: string, interval: string, pages: number, minBars: nu
   return dedup.length >= minBars ? dedup : { error: `${base} history short` };
 }
 
-/** A few days of closed 1-minute bars for the live 1/5/15/30 pack. Failures stay empty. */
+/** Refresh from real exchange candles with one paced request per symbol. */
 export async function loadBaseMinutes(bases: string[]): Promise<{ base: string; rows: Candle[] }[]> {
-  const loaded = await mapPool(bases, 4, async (base) => ({ base, rows: await klines(base, "1m", 3, 800) }));
-  const out: { base: string; rows: Candle[] }[] = [];
-  for (const row of loaded) {
-    if (!("error" in row.rows)) out.push({ base: row.base, rows: row.rows });
-  }
-  return out;
+  const loaded = await mapPool(bases, 4, async (base) => ({ base, rows: await klines(base, "1m", 1, PACK_MIN_BARS) }));
+  return loaded.flatMap(({ base, rows }) => "error" in rows ? [] : [{ base, rows: rows.slice(-480) }]);
+}
+
+export async function loadHourCloses(base: Base): Promise<{ prev: number; last: number } | { error: string }> {
+  const hour = 3_600_000;
+  const cutoff = Math.floor(Date.now() / hour) * hour;
+  const rows = await page(base, "1h", 4, cutoff - hour);
+  if ("error" in rows) return rows;
+  const last = rows.find((bar) => bar.t === cutoff - hour);
+  const prev = rows.find((bar) => bar.t === cutoff - 2 * hour);
+  if (!last || !prev) return { error: `${base} recent hourly candles missing` };
+  return { prev: prev.c, last: last.c };
 }
 
 async function liquidUniverse(mode: RankMode, count: number): Promise<{ rows: UniverseRow[]; note: string } | { error: string }> {
@@ -234,48 +238,6 @@ export async function loadTradeNames(
   return { names, note: `${universe.note} · ${names.length} selected` };
 }
 
-function align(books: Book[], cutoff: number): { bases: string[]; series: Candle[][]; dropped: string[] } | { error: string } {
-  const active = books.filter((b) => b.rows.length >= 400);
-  const dropped: string[] = [];
-  while (active.length >= 6) {
-    const maps = active.map((b) => new Map(b.rows.map((bar) => [bar.t, bar])));
-    let times = [...maps[0]!.keys()];
-    for (const map of maps.slice(1)) times = times.filter((t) => map.has(t));
-    times.sort((a, b) => a - b);
-    const span = 30 * 60_000;
-    let start = times.length - 1;
-    while (start > 0 && times[start]! - times[start - 1]! === span) start--;
-    times = times.slice(Math.max(start, 0));
-    if (times.length >= 800 && times.at(-1) === cutoff - span) {
-      return {
-        bases: active.map((b) => b.base),
-        series: maps.map((m) => times.map((t) => m.get(t)!)),
-        dropped,
-      };
-    }
-    const btc = active.find((b) => b.base === "BTC");
-    if (!btc) return { error: "BTC history missing" };
-    const btcTimes = btc.rows.map((r) => r.t);
-    let worst = -1;
-    let worstMiss = -1;
-    for (let i = 0; i < active.length; i++) {
-      const book = active[i]!;
-      if (book.forced || book.base === "BTC" || book.base === "ETH") continue;
-      const have = new Set(book.rows.map((r) => r.t));
-      let miss = 0;
-      for (const t of btcTimes) if (!have.has(t)) miss += 1;
-      if (miss > worstMiss) {
-        worstMiss = miss;
-        worst = i;
-      }
-    }
-    if (worst < 0) break;
-    dropped.push(active[worst]!.base);
-    active.splice(worst, 1);
-  }
-  return { error: "Aligned history is shorter than 800 bars." };
-}
-
 interface Cache {
   key: string;
   value: {
@@ -296,14 +258,15 @@ export async function loadSwapHistory(req: HistoryRequest = {}): Promise<History
   const mode = req.rankMode ?? "chg1h";
   const count = req.symbolCount ?? 20;
   const forwardDays = req.forwardDays ?? 5;
+  const preHistoryDays = req.preHistoryDays ?? DEFAULT_PREHISTORY_DAYS;
   const includePack = req.includePack ?? true;
   const cutoff = Math.floor(Date.now() / 1_800_000) * 1_800_000;
-  const key = `${mode}:${Math.round(count)}:${forwardDays}:${cutoff}:${includePack}`;
+  const key = `${mode}:${Math.round(count)}:${forwardDays}:${preHistoryDays}:${cutoff}:${includePack}`;
   if (cached?.key === key) return cached.value;
   const pending = requests.get(key);
   if (pending) return pending;
 
-  const task = fetchSwapHistory(mode, count, forwardDays, cutoff, includePack);
+  const task = fetchSwapHistory(mode, count, forwardDays, preHistoryDays, cutoff, includePack);
   requests.set(key, task);
   try {
     const value = await task;
@@ -314,38 +277,42 @@ export async function loadSwapHistory(req: HistoryRequest = {}): Promise<History
   }
 }
 
-async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: number, cutoff: number, includePack: boolean): Promise<HistoryResult> {
+async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: number, preHistoryDays: number, cutoff: number, includePack: boolean): Promise<HistoryResult> {
   const universe = await liquidUniverse(mode, count);
   if ("error" in universe) return universe;
   const wide = count >= 60;
   const ranked = selectBases(universe.rows, mode, wide ? universe.rows.length + BASES.length : count);
-  const forced = new Set<string>(BASES);
-  const ok: Book[] = [];
+  const ok: { base: string; rows: Candle[] }[] = [];
   const failed: string[] = [];
   const span = 30 * 60_000;
-  const minBars = Math.max(800, (forwardDays + 4) * 48);
+  const minBars = Math.max(800, (forwardDays + preHistoryDays) * 48);
+  const firstBar = cutoff - minBars * span;
+  const pages = Math.ceil(minBars / 995);
   for (let cursor = 0; cursor < ranked.length && ok.length < count;) {
     const next = ranked.slice(cursor, cursor + count - ok.length);
     cursor += next.length;
-    const loaded = await mapPool(next, 5, async (base) => ({ base, rows: await klines(base, "30m", 2, 400, cutoff), forced: forced.has(base) }));
-    for (const row of loaded) {
-      if ("error" in row.rows) failed.push(row.rows.error);
-      else {
-        const bars = row.rows;
-        const last = bars.at(-1)?.t;
-        let start = bars.length - 1;
-        while (start > 0 && bars[start]!.t - bars[start - 1]!.t === span) start--;
-        if (wide && (last !== cutoff - span || bars.length - start < minBars)) failed.push(`${row.base} incomplete window`);
-        else ok.push({ ...row, rows: wide ? bars.slice(start) : bars });
+    const loaded = await mapPool(next, 5, async (base) => ({
+      base, rows: await klines(base, "30m", pages, minBars, cutoff, true),
+    }));
+    for (const { base, rows } of loaded) {
+      if ("error" in rows) {
+        failed.push(rows.error);
+        continue;
       }
+      const window = rows.slice(-minBars);
+      if (window.some((bar, i) => bar.t !== firstBar + i * span)) {
+        failed.push(`${base} incomplete window`);
+        continue;
+      }
+      ok.push({ base, rows: window });
     }
   }
   if (wide && ok.length !== count) return { error: `Only ${ok.length} of ${count} symbols had continuous replay history. ${failed.slice(0, 8).join(" · ")}` };
   if (!ok.some((r) => r.base === "BTC") || !ok.some((r) => r.base === "ETH")) {
     return { error: failed.join(" · ") || "Candle history unavailable." };
   }
-  const aligned = align(ok, cutoff);
-  if ("error" in aligned) return { error: failed.length ? `${aligned.error} ${failed.join(" · ")}` : aligned.error };
+  if (ok.length < 6) return { error: `Only ${ok.length} symbols had continuous replay history. ${failed.slice(0, 8).join(" · ")}` };
+  const aligned = { bases: ok.map((row) => row.base), series: ok.map((row) => row.rows) };
   const rank = `${rankLabel(mode)} · ${aligned.bases.length} of ${count} symbols · forced ${BASES.join(" ")} stay · extras follow ${rankLabel(mode)}`;
   if (!includePack) return { ...aligned, intervalMin: 30, rank };
   const fineDays = forwardDays + 3;

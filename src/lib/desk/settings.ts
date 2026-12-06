@@ -1,4 +1,4 @@
-import { EVIDENCE_WINDOWS, MAX_EVIDENCE_WINDOW } from "./evidence";
+import { DEFAULT_PREHISTORY_DAYS, EVIDENCE_WINDOWS, MAX_EVIDENCE_WINDOW } from "./evidence";
 import type { Settings, VenueId } from "./types";
 import { positionCostRate, snapStep } from "./coords";
 import { RANK_LABELS } from "./universe";
@@ -56,6 +56,7 @@ export const DEFAULT_SETTINGS: Settings = {
   symbolCount: 120,
   rankMode: 1,
   forwardDays: 5,
+  preHistoryDays: DEFAULT_PREHISTORY_DAYS,
   posNeed: 2,
   bingxEnv: 1,
 };
@@ -119,6 +120,7 @@ export function clampSettings(next: Settings): Settings {
   s.symbolCount = Math.round(clamp(s.symbolCount, 8, 120));
   s.rankMode = Math.round(clamp(s.rankMode, 0, 3));
   s.forwardDays = Math.round(clamp(s.forwardDays, 3, 14));
+  s.preHistoryDays = Math.round(clamp(s.preHistoryDays, 14, 45));
   s.posNeed = Math.round(clamp(s.posNeed, 2, 4));
   s.bingxEnv = Math.round(clamp(s.bingxEnv, 0, 1));
   return s;
@@ -194,6 +196,7 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("rankMode", "Order symbols by", 0, 3, 1, 0, "Universe"),
   slider("bingxEnv", "BingX book", 0, 1, 1, 0, "Universe"),
   slider("forwardDays", "Forward days", 3, 14, 1, 0, "Universe"),
+  slider("preHistoryDays", "Replay prehistory days", 14, 45, 1, 0, "Universe"),
   slider("volumeRatio", "Volume ratio", 0, 0.6, 0.01, 2, "Universe"),
   slider("slipOfFees", "Slippage of fees", 0, 0.5, 0.01, 2, "Costs"),
   slider("bingxTaker", "BingX taker", 0.0001, 0.001, 0.0001, 4, "Costs"),

@@ -12,6 +12,7 @@ import {
   NEUTRAL_PF,
   lastFloor,
   clearsNeutral,
+  effectiveMinPf,
   sleeveScales,
   tightenStop,
   trailStop,
@@ -787,6 +788,20 @@ function simulateLane(
   risk: ReplayRisk,
   allow?: (i: number, base: number, side: Side) => boolean,
 ): LaneBook {
+  const result = walkLane(m, cfg, costRate, notional, minDistMult, risk, allow).next();
+  return result.value;
+}
+
+function* walkLane(
+  m: Market,
+  cfg: Config,
+  costRate: number,
+  notional: number,
+  minDistMult: number,
+  risk: ReplayRisk,
+  allow?: (i: number, base: number, side: Side) => boolean,
+  checkpoint?: number,
+): Generator<LaneBook, LaneBook> {
   const trades: ClosedTrade[] = [];
   let pos: {
     base: number;
@@ -827,6 +842,7 @@ function simulateLane(
     pos = null;
   };
   for (let i = WARMUP; i <= last; i++) {
+    if (i === checkpoint) yield summarizeLane(cfg, trades.slice());
     if (pos) {
       const open = m.open[pos.base]![i]!;
       const high = m.high[pos.base]![i]!;
@@ -888,6 +904,10 @@ function simulateLane(
       pos.stop = tightenStop(sig.side, stop, next);
     }
   }
+  return summarizeLane(cfg, trades);
+}
+
+function summarizeLane(cfg: Config, trades: ClosedTrade[]): LaneBook {
   const exitBars = trades.map((t) => t.exitBar);
   const prefixWin = [0];
   const prefixLoss = [0];
@@ -1661,21 +1681,32 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const posGrid = uniqNums(input.posNeeds ?? POS_GRID.filter((quorum) => quorum >= posNeed0));
   const all = configs(volumeScale, dynDefault, false, input.researchSignals);
   const reject: Rejections = { thin: 0, pnl: 0, recent: 0, hours: 0, spike: 0, shut: 0 };
+  const configuredEvidence = input.evidence ?? REPLAY_EVIDENCE;
+  const evidenceRule = input.entryPolicy === "evidence" ? {
+    ...configuredEvidence,
+    minPf: Math.max(minPf0, configuredEvidence.minPf),
+    lastPf: Math.max(minPf0, configuredEvidence.lastPf),
+  } : null;
+  const coordinationFloor = (floor: number, n: number) =>
+    effectiveMinPf(Math.max(minPf0, floor), n, evidenceRule?.autoPf ?? false);
   const lanes: LaneBook[] = [];
-  for (const cfg of all) {
-    lanes.push(simulateLane(m, cfg, costRate, notional, minDistMult, input));
+  const paused = new Map<number, Generator<LaneBook, LaneBook>>();
+  for (const [index, cfg] of all.entries()) {
+    if (evidenceRule) {
+      const walk = walkLane(m, cfg, costRate, notional, minDistMult, input, undefined, preEnd);
+      lanes.push(walk.next().value);
+      paused.set(index, walk);
+    } else {
+      lanes.push(simulateLane(m, cfg, costRate, notional, minDistMult, input));
+    }
     yield;
   }
-  m.signals.clear();
-  const baseLane = lanes.find((l) => l.cfg.id === BASELINE_ID) ?? lanes[0]!;
-  const baseFwd = baseLane.trades.filter((t) => t.entryBar >= preEnd);
-  const baseline = statsOf(baseFwd, equity0);
+  const baselineIndex = Math.max(0, lanes.findIndex((lane) => lane.cfg.id === BASELINE_ID));
+  const baseLane = lanes[baselineIndex]!;
 
   const grid = longGrid.length * shortGrid.length * lastGrid.length * posGrid.length * MIN_PF_LIFT.length;
   let passed = 0;
   const laneBest = new Map<number, GatePick>();
-  const evidenceRule = input.entryPolicy === "evidence" ?
-    input.evidence ?? REPLAY_EVIDENCE : null;
   const block = new Map<number, NonNullable<SimLane["block"]>>();
   const eligible: number[] = [];
   lanes.forEach((lane, idx) => {
@@ -1688,19 +1719,15 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     if (raw.fail && !evidenceRule) continue;
     if (evidenceRule) {
       const prefix = evidencePrefix(lane.trades.map((trade) => trade.net));
-      let tradeIndex = 0;
-      const evidenceRows = lane.trades.filter((trade) => {
-        const closed = tradeIndex++;
-        return trade.entryBar >= fitEnd &&
-          evidenceAt(prefix, closed, evidenceRule).ok &&
-          (lane.posCounts[closed] ?? 0) >= posNeed0;
-      });
-      const heldRows = evidenceRows.filter((trade) => trade.exitBar < preEnd);
+      const boundary = evidenceAt(prefix, lane.trades.length, evidenceRule);
+      const heldRows = raw.fail ? [] : lane.trades.filter((trade, closed) =>
+        trade.entryBar >= fitEnd &&
+        evidenceAt(prefix, closed, evidenceRule).ok &&
+        (lane.posCounts[closed] ?? 0) >= posNeed0);
       const val = statsOf(heldRows, equity0);
       const held = Math.min(raw.recentPf, raw.valPf, raw.fitPf, val.pf);
       const qualified = !raw.fail && val.trades >= 4 && val.net > 0 && val.winHours / val.hours >= 0.5 &&
-        clearsNeutral(held, Math.max(minPf0, 1.25));
-      const boundary = evidenceAt(prefix, countClosedBefore(lane.exitBars, preEnd), evidenceRule);
+        clearsNeutral(held, coordinationFloor(1.25, val.trades));
       block.set(li, {
         qualified,
         reason: raw.fail ?? (qualified ? "qualified" : "gated-validation"),
@@ -1708,15 +1735,17 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         recentPf: boundary.recentPf,
         validationTrades: val.trades,
         validationPf: val.pf,
-        forwardSignals: evidenceRows.filter((trade) => trade.entryBar >= preEnd).length,
+        forwardSignals: 0,
+        forwardEvaluated: false,
       });
+      if (!qualified && li !== baselineIndex) paused.delete(li);
       if (qualified) {
         const score = pfOrderScore(Math.min(held, 1.8), val.trades, ratio) -
           Math.log1p(val.maxDd / val.net);
         laneBest.set(li, {
           lane: li, score, loPf: held, recentPf: raw.recentPf, longN: evidenceRule.history,
           shortN: 0, lastN: evidenceRule.last, posNeed: posNeed0, minPf: evidenceRule.minPf,
-          fit: raw.fit, val: heldRows, evidenceRows,
+          fit: raw.fit, val: heldRows, evidenceRows: [],
         });
         passed++;
       }
@@ -1756,6 +1785,33 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     if (!laneBest.has(li)) reject.shut += 1;
     yield;
   }
+  // The baseline remains an independent comparison. Only Block-qualified lanes
+  // advance their strategy state beyond the cutoff.
+  let baselineForwardLane = baseLane;
+  if (evidenceRule) {
+    for (const [index, walk] of paused) {
+      const old = lanes[index]!;
+      const end = walk.next().value;
+      if (index === baselineIndex) baselineForwardLane = end;
+      const candidate = laneBest.get(index);
+      if (candidate) {
+        lanes[index] = end;
+        const prefix = evidencePrefix(end.trades.map((trade) => trade.net));
+        candidate.evidenceRows = end.trades.slice(old.trades.length).filter((trade, offset) => {
+          const closed = old.trades.length + offset;
+          return trade.entryBar >= preEnd && evidenceAt(prefix, closed, evidenceRule).ok &&
+            (end.posCounts[closed] ?? 0) >= posNeed0;
+        });
+        const status = block.get(index)!;
+        status.forwardSignals = candidate.evidenceRows.length;
+        status.forwardEvaluated = true;
+      }
+      yield;
+    }
+  }
+  m.signals.clear();
+  const baseFwd = baselineForwardLane.trades.filter((trade) => trade.entryBar >= preEnd);
+  const baseline = statsOf(baseFwd, equity0);
   const candidates = (input.entryPolicy === "validated" || evidenceRule ? 1 : grid) * all.length;
 
   const famBest = new Map<string, GatePick>();
@@ -1766,10 +1822,10 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   }
   const ranked = [...famBest.values()].sort((a, b) => b.score - a.score);
   const portfolio: GatePick[] = [];
-  if (ranked[0] && clearsNeutral(ranked[0].loPf, Math.max(minPf0, 1.3))) {
+  if (ranked[0] && clearsNeutral(ranked[0].loPf, coordinationFloor(1.3, ranked[0].val.length))) {
     portfolio.push(ranked[0]);
     const second = ranked[1];
-    if (second && second.loPf >= ranked[0].loPf * 0.9 && clearsNeutral(second.loPf, Math.max(minPf0, 1.25))) {
+    if (second && second.loPf >= ranked[0].loPf * 0.9 && clearsNeutral(second.loPf, coordinationFloor(1.25, second.val.length))) {
       const leadCfg = lanes[ranked[0].lane]!.cfg;
       const nextCfg = lanes[second.lane]!.cfg;
       const stacked = leadCfg.side !== "both" && leadCfg.side === nextCfg.side;

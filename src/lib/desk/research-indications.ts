@@ -2,6 +2,7 @@ import type { Side } from './types.ts';
 
 export const NEW_SIGNALS = [
   'fibonacci', 'retracement-control', 'double-turn', 'channel', 'forecast', 'bollinger-stoch', 'trend-combo',
+  'swing-reclaim', 'inside-expansion', 'forecast-persistence',
 ] as const;
 export type Experiment = typeof NEW_SIGNALS[number];
 
@@ -13,6 +14,26 @@ export function researchDirection(type: Experiment, lookback: number,
   const price = closes[end]!;
   const start = end - lookback;
   if (start < 1 || !(atr > 0) || !(price > 0)) return null;
+  if (type === 'inside-expansion') {
+    const parent = end - 2;
+    const inside = end - 1;
+    const upper = highs[parent]!;
+    const lower = lows[parent]!;
+    if (highs[inside]! > upper || lows[inside]! < lower ||
+        highs[inside]! - lows[inside]! > .65 * (upper - lower) ||
+        upper - lower > 2 * atr) return null;
+    const trend = previous - closes[start]!;
+    if (fast > slow && trend > 0 && price > upper && price - upper <= atr) return 'long';
+    if (fast < slow && trend < 0 && price < lower && lower - price <= atr) return 'short';
+    return null;
+  }
+  if (type === 'forecast-persistence') {
+    const drift = (previous - closes[start]!) / (lookback - 1);
+    const estimate = previous + 4 * drift;
+    if (fast > slow && estimate - price > .65 * atr && price > previous) return 'long';
+    if (fast < slow && price - estimate > .65 * atr && price < previous) return 'short';
+    return null;
+  }
   let high = -Infinity;
   let low = Infinity;
   let mean = 0;
@@ -37,6 +58,12 @@ export function researchDirection(type: Experiment, lookback: number,
   const slope = (xTimesY - midpoint * mean) / (n * (n * n - 1) / 12);
   const average = previous + mean / n;
   const deviation = Math.sqrt(Math.max(0, squares / n - (mean / n) ** 2));
+  if (type === 'swing-reclaim') {
+    if (span < 2 * atr) return null;
+    if (lows[end]! < low && price > low + .15 * atr && price > previous && !down) return 'long';
+    if (highs[end]! > high && price < high - .15 * atr && price < previous && !up) return 'short';
+    return null;
+  }
   if (type === 'fibonacci' || type === 'retracement-control') {
     const ratios = type === 'fibonacci' ? [0.382, 0.50, 0.618] : [0.425, 0.55, 0.675];
     const ratio = ratios[lookback === 8 ? 0 : lookback === 16 ? 1 : 2]!;

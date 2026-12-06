@@ -165,21 +165,6 @@ export async function bingxFunding(base: Base): Promise<{ funding: FundingSnap; 
   return { funding: { rate, mark, index, ts: Date.now() }, ms: r.ms };
 }
 
-export async function bingxHourly(base: Base): Promise<{ prev: number; last: number; ms: number } | { error: string; ms: number }> {
-  const r = await getJson(`${BINGX}/openApi/swap/v3/quote/klines?symbol=${base}-USDT&interval=1h&limit=3`);
-  if (!r.ok) return { error: r.error, ms: r.ms };
-  const data = (r.json as { data?: unknown }).data;
-  if (!Array.isArray(data) || data.length < 2) return { error: "klines unknown", ms: r.ms };
-  const closes = data
-    .map((row) => (row && typeof row === "object" ? num((row as Record<string, unknown>).close) : null))
-    .filter((n): n is number => n !== null);
-  if (closes.length < 2) return { error: "klines unknown", ms: r.ms };
-  const prev = closes[closes.length - 2]!;
-  const last = closes[closes.length - 1]!;
-  if (!(prev > 0)) return { error: "klines unknown", ms: r.ms };
-  return { prev, last, ms: r.ms };
-}
-
 let bybitHost: string | null = null;
 
 export async function bybitProbe(base: Base = "BTC"): Promise<

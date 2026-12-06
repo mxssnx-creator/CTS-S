@@ -1,4 +1,4 @@
-import { clearsNeutral, pfBetween, prefixOf } from "./coords.ts";
+import { clearsNeutral, effectiveMinPf, pfBetween, prefixOf } from "./coords.ts";
 
 export interface EvidenceRule {
   history: number;
@@ -8,6 +8,7 @@ export interface EvidenceRule {
   autoPf?: boolean;
 }
 
+export const DEFAULT_PREHISTORY_DAYS = 28;
 export const EVIDENCE_WINDOWS = { history: 16, last: 12 } as const;
 export const MAX_EVIDENCE_WINDOW = 60;
 export const REPLAY_EVIDENCE: EvidenceRule = { ...EVIDENCE_WINDOWS, minPf: 1.25, lastPf: 1.15 };
@@ -41,8 +42,8 @@ export function evidenceAt(prefix: EvidencePrefix, count: number, rule: Evidence
     prefix.losses[recent]! - prefix.losses[start]! >= 2 &&
     prefix.wins[count]! - prefix.wins[recent]! >= 2 &&
     prefix.losses[count]! - prefix.losses[recent]! >= 1;
-  const olderFloor = rule.minPf + (rule.autoPf ? 0.1 * Math.sqrt(12 / rule.history) : 0);
-  const recentFloor = rule.lastPf + (rule.autoPf ? 0.1 * Math.sqrt(12 / rule.last) : 0);
+  const olderFloor = effectiveMinPf(rule.minPf, rule.history, rule.autoPf ?? false);
+  const recentFloor = effectiveMinPf(rule.lastPf, rule.last, rule.autoPf ?? false);
   return { ok: mixed && clearsNeutral(historyPf, olderFloor) && clearsNeutral(recentPf, recentFloor),
     historyPf, recentPf, olderFloor, recentFloor };
 }

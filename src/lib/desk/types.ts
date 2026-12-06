@@ -78,6 +78,7 @@ export interface Settings {
   rankMode: number;
   /** Forward window of the sim, in days. */
   forwardDays: number;
+  preHistoryDays: number;
   /** How many of the last-1..4 outcome windows must pass. 2–4. */
   posNeed: number;
   /** 0 = real BingX signed host. 1 = x02 simulated (VST). Default 1. */
@@ -147,6 +148,8 @@ export interface QuoteRow {
   bybit: number | null;
   bid: number | null;
   ask: number | null;
+  scanState?: "evaluated" | "blocked" | "error" | "pending";
+  scanReason?: string;
 }
 
 export interface DeskSnapshot {
@@ -189,7 +192,7 @@ export interface DeskSnapshot {
   lastTickTs: number;
   settings: Settings;
   notes: string[];
-  scan?: { requested: number; active: number; evaluated: number; warmed: number };
+  scan?: { requested: number; active: number; evaluated: number; warmed: number; pending?: number; blocked?: number; errors?: number };
   quotes: QuoteRow[];
 }
 
@@ -234,6 +237,7 @@ export interface SimLane {
     validationTrades: number;
     validationPf: number;
     forwardSignals: number;
+    forwardEvaluated: boolean;
   };
 }
 

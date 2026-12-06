@@ -233,7 +233,7 @@ export function DeskApp() {
             <section className="overflow-x-auto rounded-lg border border-line">
               {snap.scan ? (
               <p className="mb-2 text-xs text-muted">
-                {snap.scan.requested} requested · {snap.scan.active} active · {snap.scan.evaluated} evaluated · {snap.scan.warmed} minute histories ready
+                {snap.scan.requested} requested · {snap.scan.active} active · {snap.scan.evaluated} evaluated · {snap.scan.warmed} minute histories ready · {snap.scan.pending ?? 0} pending · {snap.scan.blocked ?? 0} data-blocked · {snap.scan.errors ?? 0} errors
               </p>
             ) : null}
             <table className="w-full min-w-[36rem] text-left text-xs">
@@ -244,6 +244,7 @@ export function DeskApp() {
                     <th className="px-3 py-2 font-medium">Bybit</th>
                     <th className="px-3 py-2 font-medium">Bid</th>
                     <th className="px-3 py-2 font-medium">Ask</th>
+                    <th className="px-3 py-2 font-medium">Scan result</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -254,6 +255,7 @@ export function DeskApp() {
                       <td className="px-3 py-2">{fmtPx(q.bybit)}</td>
                       <td className="px-3 py-2 text-up">{fmtPx(q.bid)}</td>
                       <td className="px-3 py-2 text-down">{fmtPx(q.ask)}</td>
+                      <td className="px-3 py-2" title={q.scanReason}>{q.scanReason ?? q.scanState ?? "pending"}</td>
                     </tr>
                   ))}
                 </tbody>

@@ -85,6 +85,10 @@ export function pfBetween(win: number[], loss: number[], start: number, end: num
   return w / l;
 }
 
+export function effectiveMinPf(floor: number, samples: number, auto: boolean): number {
+  return floor + (auto ? 0.1 * Math.sqrt(12 / Math.max(1, samples)) : 0);
+}
+
 export interface StagePf {
   ok: boolean;
   stage: "long" | "short" | "last" | "open";
@@ -109,6 +113,7 @@ export function sequentialStages(
   lastN: number,
   minPf: number,
   live: boolean,
+  autoPf = false,
 ): StagePf {
   const lastStart = count - lastN;
   const shortStart = lastStart - shortN;
@@ -121,7 +126,7 @@ export function sequentialStages(
     shortPf: shortStart >= 0 ? pfBetween(win, loss, shortStart, lastStart) : null,
     lastPf: lastStart >= 0 ? pfBetween(win, loss, lastStart, count) : null,
   };
-  const check = (pf: number | null, have: boolean, stage: StagePf["stage"]) => {
+  const check = (pf: number | null, have: boolean, samples: number, stage: StagePf["stage"]) => {
     if (!out.ok) return;
     if (!have) {
       if (!live) {
@@ -130,16 +135,16 @@ export function sequentialStages(
       }
       return;
     }
-    if (pf === null || pf < minPf) {
+    if (pf === null || pf < effectiveMinPf(minPf, samples, autoPf)) {
       out.ok = false;
       out.stage = stage;
       return;
     }
     out.passed += 1;
   };
-  check(out.longPf, longStart >= 0, "long");
-  check(out.shortPf, shortStart >= 0, "short");
-  check(out.lastPf, lastStart >= 0, "last");
+  check(out.longPf, longStart >= 0, longN, "long");
+  check(out.shortPf, shortStart >= 0, shortN, "short");
+  check(out.lastPf, lastStart >= 0, lastN, "last");
   return out;
 }
 
@@ -160,9 +165,10 @@ export function sequentialOnNets(
   lastN: number,
   minPf: number,
   live: boolean,
+  autoPf = false,
 ): StagePf {
   const { win, loss } = prefixOf(nets);
-  return sequentialStages(win, loss, nets.length, longN, shortN, lastN, minPf, live);
+  return sequentialStages(win, loss, nets.length, longN, shortN, lastN, minPf, live, autoPf);
 }
 
 /**
