@@ -1527,12 +1527,11 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
       const { rankModeOf, rankLabel } = await import("./universe");
       const s = d.settings;
       const mode = rankModeOf(s.rankMode);
-      const hist = await loadSwapHistory({ symbolCount: s.symbolCount, rankMode: mode });
+      const hist = await loadSwapHistory({ symbolCount: s.symbolCount, rankMode: mode, forwardDays: s.forwardDays });
       if ("error" in hist) return { ok: false, say: hist.error, snapshot: snapshot() };
       const sim = await runSimAsync({
         ...hist,
         taker: Math.max(s.bingxTaker, s.bybitTaker),
-        maker: Math.max(s.bingxMaker, s.bybitMaker),
         slipOfFees: s.slipOfFees,
         minPf: s.minPf,
         pfOrderRatio: s.pfOrderRatio,
@@ -1545,6 +1544,8 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
         lastN: s.lastN,
         posNeed: s.posNeed,
         minDistMult: s.minDistMult,
+        maxStopRate: s.stopLoss,
+        notional: s.paperEquity * s.maxPerTrade,
         equity: s.paperEquity,
         forwardDays: s.forwardDays,
         rankLabel: `${rankLabel(mode)} · ${s.symbolCount} requested · ${hist.rank}`,

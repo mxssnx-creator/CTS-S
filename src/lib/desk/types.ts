@@ -223,6 +223,7 @@ export interface SimLane {
 }
 
 export interface SimHour {
+  /** UTC epoch hour of the exit candle. */
   hour: number;
   net: number;
   trades: number;
@@ -242,6 +243,9 @@ export interface SimFill {
   side: Side;
   net: number;
   reason: string;
+  lane?: string;
+  stopRate?: number;
+  targetRate?: number;
 }
 
 export interface SimGate {

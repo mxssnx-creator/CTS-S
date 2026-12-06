@@ -49,8 +49,8 @@ export const DEFAULT_SETTINGS: Settings = {
   arbMinBps: 12,
   symbolCount: 20,
   rankMode: 0,
-  forwardDays: 7,
-  posNeed: 3,
+  forwardDays: 5,
+  posNeed: 2,
   bingxEnv: 1,
 };
 

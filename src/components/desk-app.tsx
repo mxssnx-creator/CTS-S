@@ -750,7 +750,7 @@ function SimPanel({
                   ) : null}
                   {sim.hours.map((h) => (
                     <tr key={h.hour} className="border-t border-line font-mono">
-                      <td className="px-3 py-2">{String(h.hour).padStart(2, "0")}</td>
+                      <td className="px-3 py-2">{new Date(h.hour * 3_600_000).toISOString().slice(5, 16).replace("T", " ")}</td>
                       <td className="px-3 py-2">{h.trades}</td>
                       <td className={`px-3 py-2 ${h.net >= 0 ? "text-up" : "text-down"}`}>{signed(h.net)}</td>
                     </tr>

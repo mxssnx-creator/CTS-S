@@ -135,3 +135,32 @@ function noisy(n: number, step: number, start: number, wobble: number, seed: num
   }
   return out;
 }
+
+test("selection and sizing use pre-history, while hourly output uses dated exits", async () => {
+  const bases = ["BTC", "ETH", "SOL", "DOGE"];
+  const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
+  const options = { bases, series, intervalMin: 30, forwardDays: 5, maxStopRate: 0.02, keepAll: true };
+  const clean = runSim(options);
+  const fwd = series[0]!.findIndex((bar) => bar.t === clean.fwdFromTs);
+  assert.equal(720 - fwd, 240);
+  const perturbed = series.map((row) => row.map((bar, i) => {
+    return i < fwd ? bar : { ...bar, o: bar.o * 0.5, h: bar.h * 0.5, l: bar.l * 0.5, c: bar.c * 0.5 };
+  }));
+  const stressed = runSim({ ...options, series: perturbed });
+  assert.equal(stressed.book.label, clean.book.label);
+  assert.deepEqual(stressed.gate, clean.gate);
+  assert.ok(clean.fills.length > 0);
+  assert.ok(clean.fills.every((fill) => fill.stopRate! <= 0.02));
+  assert.deepEqual(clean.hours.map(({ hour }) => hour), [...new Set(clean.fills.map((fill) => Math.floor(fill.exitTs / 3_600_000)))]);
+  const { runSimAsync } = await import("./sim.ts");
+  const [asyncClean, asyncStressed] = await Promise.all([runSimAsync(options), runSimAsync({ ...options, series: perturbed })]);
+  assert.deepEqual(asyncClean, clean);
+  assert.deepEqual(asyncStressed, stressed);
+});
+
+test("incomplete or misaligned candle tapes fail explicitly", () => {
+  const bases = ["BTC", "ETH"];
+  const series = bases.map(() => walk(700, 0.002, 100));
+  assert.throws(() => runSim({ bases, series: [series[0]!, series[1]!.slice(1)], intervalMin: 30 }), /aligned candles/);
+  assert.throws(() => runSim({ bases, series, intervalMin: 30, forwardDays: 20 }), /Not enough/);
+});

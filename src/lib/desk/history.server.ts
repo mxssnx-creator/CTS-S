@@ -5,10 +5,13 @@ import { rankLabel, selectBases, type RankMode, type UniverseRow } from "./unive
 const BINGX = "https://open-api.bingx.com";
 const LIQUID = 60;
 const MIN_QUOTE = 1_000_000;
+const KLINE_PAGE_SIZE = 1440;
+let nextKlineAt = 0;
 
 export interface HistoryRequest {
   symbolCount?: number;
   rankMode?: RankMode;
+  forwardDays?: number;
 }
 
 interface Book {
@@ -34,17 +37,25 @@ async function mapPool<T, R>(items: T[], width: number, fn: (item: T, index: num
   return out;
 }
 
-async function getText(url: string): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+async function getText(url: string, paceKlines = false): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
   let last = "unknown";
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (paceKlines) {
+      // The public candle endpoint shares a one-request-per-second IP limit.
+      const now = Date.now();
+      const scheduled = Math.max(now, nextKlineAt);
+      nextKlineAt = scheduled + 1050;
+      if (scheduled > now) await sleep(scheduled - now);
+    }
     try {
       const res = await fetch(url, {
         signal: AbortSignal.timeout(10000),
         headers: { accept: "application/json", "user-agent": "CTS-S/1.0" },
       });
       const text = await res.text();
-      if (res.status === 429 || res.status >= 500) {
-        last = `HTTP ${res.status}`;
+      if (res.status === 429 || res.status >= 500 ||
+          (paceKlines && /稍后重试|too many requests|rate limit/i.test(text))) {
+        last = res.ok ? "BingX asked to retry" : `HTTP ${res.status}`;
         await sleep(350 * (attempt + 1));
         continue;
       }
@@ -95,7 +106,7 @@ function hourStats(bars: Candle[]): { chg1h: number; vol1h: number } | null {
 
 async function page(base: string, interval: string, limit: number, endTime: number | null): Promise<Candle[] | { error: string }> {
   const end = endTime === null ? "" : `&endTime=${endTime}`;
-  const res = await getText(`${BINGX}/openApi/swap/v3/quote/klines?symbol=${base}-USDT&interval=${interval}&limit=${limit}${end}`);
+  const res = await getText(`${BINGX}/openApi/swap/v3/quote/klines?symbol=${base}-USDT&interval=${interval}&limit=${limit}${end}`, true);
   if (!res.ok) return { error: `${base} ${res.error}` };
   let json: { code?: number; msg?: string };
   try {
@@ -109,19 +120,24 @@ async function page(base: string, interval: string, limit: number, endTime: numb
   return bars;
 }
 
-async function klines(base: string, interval: string, pages: number, minBars: number): Promise<Candle[] | { error: string }> {
+async function klines(base: string, interval: string, pages: number, minBars: number, cutoff = Date.now()): Promise<Candle[] | { error: string }> {
   const gotPages: Candle[] = [];
-  let end: number | null = null;
+  const span = Number.parseInt(interval, 10) * 60_000;
+  let end = Math.floor(cutoff / span) * span - span;
   for (let n = 0; n < pages; n++) {
-    const got = await page(base, interval, 1000, end);
+    const got = await page(base, interval, KLINE_PAGE_SIZE, end);
     if ("error" in got) {
       if (n === 0) return got;
       break;
     }
-    gotPages.push(...got);
-    const oldest = Math.min(...got.map((b) => b.t));
+    let oldest = Infinity;
+    for (const bar of got) {
+      if (bar.t > end || bar.t + span > cutoff) continue;
+      oldest = Math.min(oldest, bar.t);
+      gotPages.push(bar);
+    }
     if (!Number.isFinite(oldest)) break;
-    end = oldest - 1;
+    end = oldest - span;
   }
   gotPages.sort((a, b) => a.t - b.t);
   const dedup: Candle[] = [];
@@ -134,7 +150,7 @@ async function klines(base: string, interval: string, pages: number, minBars: nu
 
 /** A few days of closed 1-minute bars for the live 1/5/15/30 pack. Failures stay empty. */
 export async function loadBaseMinutes(bases: string[]): Promise<{ base: string; rows: Candle[] }[]> {
-  const loaded = await mapPool(bases, 4, async (base) => ({ base, rows: await klines(base, "1m", 4, 800) }));
+  const loaded = await mapPool(bases, 4, async (base) => ({ base, rows: await klines(base, "1m", 3, 800) }));
   const out: { base: string; rows: Candle[] }[] = [];
   for (const row of loaded) {
     if (!("error" in row.rows)) out.push({ base: row.base, rows: row.rows });
@@ -179,10 +195,13 @@ async function liquidUniverse(mode: RankMode): Promise<{ rows: UniverseRow[]; no
     probe.push({ base, quoteVol24h: 0, chg1h: 0, vol1h: 0, exchangeRank: 10_000 });
   }
   if (mode === "chg1h" || mode === "vol1h") {
+    const hour = 3_600_000;
+    const cutoff = Math.floor(Date.now() / hour) * hour;
     await mapPool(probe, 8, async (row) => {
-      const got = await page(row.base, "1h", 4, null);
+      const got = await page(row.base, "1h", 3, cutoff - hour);
       if ("error" in got) return;
-      const stats = hourStats(got);
+      const closed = got.filter((bar) => bar.t < cutoff).sort((a, b) => a.t - b.t);
+      const stats = hourStats(closed);
       if (!stats) return;
       row.chg1h = stats.chg1h;
       row.vol1h = stats.vol1h;
@@ -213,7 +232,7 @@ export async function loadTradeNames(
   return { names, note: `${universe.note} · ${names.length} selected` };
 }
 
-function align(books: Book[]): { bases: string[]; series: Candle[][]; dropped: string[] } | { error: string } {
+function align(books: Book[], cutoff: number): { bases: string[]; series: Candle[][]; dropped: string[] } | { error: string } {
   const active = books.filter((b) => b.rows.length >= 400);
   const dropped: string[] = [];
   while (active.length >= 6) {
@@ -221,7 +240,11 @@ function align(books: Book[]): { bases: string[]; series: Candle[][]; dropped: s
     let times = [...maps[0]!.keys()];
     for (const map of maps.slice(1)) times = times.filter((t) => map.has(t));
     times.sort((a, b) => a - b);
-    if (times.length >= 800) {
+    const span = 30 * 60_000;
+    let start = times.length - 1;
+    while (start > 0 && times[start]! - times[start - 1]! === span) start--;
+    times = times.slice(Math.max(start, 0));
+    if (times.length >= 800 && times.at(-1) === cutoff - span) {
       return {
         bases: active.map((b) => b.base),
         series: maps.map((m) => times.map((t) => m.get(t)!)),
@@ -253,7 +276,6 @@ function align(books: Book[]): { bases: string[]; series: Candle[][]; dropped: s
 
 interface Cache {
   key: string;
-  at: number;
   value: {
     bases: string[];
     series: Candle[][];
@@ -264,35 +286,37 @@ interface Cache {
   };
 }
 
-function cacheBag(): { hist?: Cache } {
-  const g = globalThis as unknown as { __ctsHist?: Cache };
-  return { get hist() { return g.__ctsHist; }, set hist(v) { g.__ctsHist = v; } };
-}
+type HistoryResult = Cache["value"] | { error: string };
+const requests = new Map<string, Promise<HistoryResult>>();
+let cached: Cache | undefined;
 
-export async function loadSwapHistory(
-  req: HistoryRequest = {},
-): Promise<
-  | {
-      bases: string[];
-      series: Candle[][];
-      intervalMin: number;
-      rank: string;
-      fine?: { bases: string[]; series: Candle[][]; intervalMin: number };
-      mid?: { bases: string[]; series: Candle[][]; intervalMin: number };
-    }
-  | { error: string }
-> {
+export async function loadSwapHistory(req: HistoryRequest = {}): Promise<HistoryResult> {
   const mode = req.rankMode ?? "chg1h";
   const count = req.symbolCount ?? 20;
-  const key = `${mode}:${Math.round(count)}`;
-  const bag = cacheBag();
-  if (bag.hist && bag.hist.key === key && Date.now() - bag.hist.at < 5 * 60_000) return bag.hist.value;
+  const forwardDays = req.forwardDays ?? 5;
+  const cutoff = Math.floor(Date.now() / 1_800_000) * 1_800_000;
+  const key = `${mode}:${Math.round(count)}:${forwardDays}:${cutoff}`;
+  if (cached?.key === key) return cached.value;
+  const pending = requests.get(key);
+  if (pending) return pending;
 
+  const task = fetchSwapHistory(mode, count, forwardDays, cutoff);
+  requests.set(key, task);
+  try {
+    const value = await task;
+    if (!("error" in value)) cached = { key, value };
+    return value;
+  } finally {
+    requests.delete(key);
+  }
+}
+
+async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: number, cutoff: number): Promise<HistoryResult> {
   const universe = await liquidUniverse(mode);
   if ("error" in universe) return universe;
   const wanted = selectBases(universe.rows, mode, count);
   const forced = new Set<string>(BASES);
-  const loaded = await mapPool(wanted, 5, async (base) => ({ base, rows: await klines(base, "30m", 2, 400), forced: forced.has(base) }));
+  const loaded = await mapPool(wanted, 5, async (base) => ({ base, rows: await klines(base, "30m", 2, 400, cutoff), forced: forced.has(base) }));
   const ok: Book[] = [];
   const failed: string[] = [];
   for (const row of loaded) {
@@ -302,50 +326,34 @@ export async function loadSwapHistory(
   if (!ok.some((r) => r.base === "BTC") || !ok.some((r) => r.base === "ETH")) {
     return { error: failed.join(" · ") || "Candle history unavailable." };
   }
-  const aligned = align(ok);
+  const aligned = align(ok, cutoff);
   if ("error" in aligned) return { error: failed.length ? `${aligned.error} ${failed.join(" · ")}` : aligned.error };
   const rank = `${rankLabel(mode)} · ${aligned.bases.length} of ${wanted.length} symbols · forced ${BASES.join(" ")} stay · extras follow ${rankLabel(mode)}`;
-  const fineBases = aligned.bases.slice(0, 8);
-  const fineLoaded = await mapPool(fineBases, 4, async (base) => ({ base, rows: await klines(base, "1m", 8, 2500) }));
-  const fineBooks: Book[] = [];
-  for (const row of fineLoaded) {
-    if (!("error" in row.rows)) fineBooks.push({ base: row.base, rows: row.rows, forced: true });
-  }
-  let fine: { bases: string[]; series: Candle[][]; intervalMin: number } | undefined;
-  if (fineBooks.some((b) => b.base === "BTC") && fineBooks.length >= 4) {
-    const maps = fineBooks.map((b) => new Map(b.rows.map((bar) => [bar.t, bar])));
-    let times = [...maps[0]!.keys()];
-    for (const map of maps.slice(1)) times = times.filter((t) => map.has(t));
-    times.sort((a, b) => a - b);
-    if (times.length >= 2000) {
-      fine = {
-        bases: fineBooks.map((b) => b.base),
-        series: maps.map((map) => times.map((t) => map.get(t)!)),
-        intervalMin: 1,
-      };
-    }
-  }
-  let mid: { bases: string[]; series: Candle[][]; intervalMin: number } | undefined;
-  const midBases = fine?.bases ?? fineBases;
-  const midLoaded = await mapPool(midBases, 4, async (base) => ({ base, rows: await klines(base, "15m", 3, 1100) }));
-  const midBooks: Book[] = [];
-  for (const row of midLoaded) {
-    if (!("error" in row.rows)) midBooks.push({ base: row.base, rows: row.rows, forced: true });
-  }
-  if (midBooks.some((b) => b.base === "BTC") && midBooks.length >= 4) {
-    const maps = midBooks.map((b) => new Map(b.rows.map((bar) => [bar.t, bar])));
-    let times = [...maps[0]!.keys()];
-    for (const map of maps.slice(1)) times = times.filter((t) => map.has(t));
-    times.sort((a, b) => a - b);
-    if (times.length >= 1100) {
-      mid = {
-        bases: midBooks.map((b) => b.base),
-        series: maps.map((map) => times.map((t) => map.get(t)!)),
-        intervalMin: 15,
-      };
-    }
-  }
-  const value = { bases: aligned.bases, series: aligned.series, intervalMin: 30, rank, fine, mid };
-  bag.hist = { key, at: Date.now(), value };
-  return value;
+  const fineDays = forwardDays + 3;
+  const fineBars = fineDays * 1440;
+  const midBars = (forwardDays + 10) * 96;
+  const tapes = await mapPool(
+    aligned.bases.flatMap((base) => [
+      { base, intervalMin: 1, bars: fineBars },
+      { base, intervalMin: 15, bars: midBars },
+    ]),
+    6,
+    async ({ base, intervalMin, bars }) => {
+      const rows = await klines(base, `${intervalMin}m`, Math.ceil(bars / KLINE_PAGE_SIZE), bars, cutoff);
+      return { base, intervalMin, rows: "error" in rows ? [] : rows.slice(-bars) };
+    },
+  );
+  const tapeOf = (intervalMin: number) => {
+    const span = intervalMin * 60_000;
+    const bars = intervalMin === 1 ? fineBars : midBars;
+    const start = cutoff - bars * span;
+    const books = tapes.filter((row) =>
+      row.intervalMin === intervalMin &&
+      row.rows.length === bars &&
+      row.rows.every((bar, i) => bar.t === start + i * span),
+    );
+    if (books.length < 4 || !books.some((row) => row.base === "BTC")) return undefined;
+    return { bases: books.map((row) => row.base), series: books.map((row) => row.rows), intervalMin };
+  };
+  return { ...aligned, intervalMin: 30, rank, fine: tapeOf(1), mid: tapeOf(15) };
 }
