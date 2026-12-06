@@ -38,13 +38,19 @@ test("Auto PF raises a sparse window floor and never relaxes the configured mini
 });
 
 
-test("positive Exec Short tests only the requested completed window and isolates insufficient evidence", () => {
+test("Exec Short uses exactly ten prior closes", () => {
   const wins = Array.from({ length: 5 }, () => [2, -1]).flat();
   const nets = [...Array(10).fill(-3), ...wins];
   const prefix = evidencePrefix([...nets, -100, -100]);
-  assert.equal(positiveExecAt(prefix, 20, 10, 1.15, false).ok, true);
-  assert.equal(positiveExecAt(prefix, 20, 20, 1.15, false).reason, "min-pf");
-  assert.equal(positiveExecAt(prefix, 20, 25, 1.15, false).reason, "insufficient");
-  assert.equal(positiveExecAt(prefix, 20, 0, 1.15, false).reason, "bypass");
-  assert.equal(positiveExecAt(evidencePrefix(nets), 20, 10, 1.15, false).pf, 2);
+  assert.equal(positiveExecAt(prefix, 20, 1.15, false).ok, true);
+  assert.equal(positiveExecAt(prefix, 10, 1.15, false).reason, "min-pf");
+  assert.equal(positiveExecAt(prefix, 9, 1.15, false).reason, "insufficient");
+  assert.equal(positiveExecAt(evidencePrefix(nets), 20, 1.15, false).pf, 2);
+});
+
+test("signed eligibility still requires the separate ten-close Exec window after older and recent evidence passes", () => {
+  const newestTen = Array.from({ length: 5 }, () => [1, -1]).flat();
+  const nets = [...old, 3, 3, ...newestTen];
+  assert.equal(evidenceAt(evidencePrefix(nets), nets.length, LIVE_EVIDENCE).ok, true);
+  assert.equal(liveEvidence(nets, 1.15), false);
 });

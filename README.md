@@ -20,7 +20,7 @@ Not financial advice. A stop is not a promise if the book gaps.
 
 ## Replay defaults
 
-The coordinated replay uses 120 symbols, 28 days of contiguous prehistory, and a five-day forward period. The default evidence windows are 16 older closes and 12 recent closes. Fixed PF is enabled by default, with a configurable minimum of 1.15 and stricter qualification floors where required. Auto PF can raise those floors using sample size. Experimental signals and the per-direction replay loss pause are available in settings.
+The coordinated replay uses 120 symbols, 28 days of contiguous prehistory, and a five-day forward period. The default evidence windows are 16 older closes and 12 recent closes. Fixed PF is enabled by default, with a configurable minimum of 1.15 and stricter qualification floors where required. Auto PF can raise those floors using sample size. Exec Short uses a fixed positive PF evaluation over the last 10 completed samples for both coordinated replay and signed-entry eligibility. Experimental signals and the per-direction replay loss pause are available in settings.
 
 Block qualifies each replay lane on completed prehistory. Failed lanes skip the forward simulation. Axis ranks the qualified families using held-out qualification data, then allocates forward trades. The reference baseline has its own forward path for comparison.
 
