@@ -120,7 +120,7 @@ async function page(base: string, interval: string, limit: number, endTime: numb
   return bars;
 }
 
-async function klines(base: string, interval: string, pages: number, minBars: number, cutoff = Date.now()): Promise<Candle[] | { error: string }> {
+async function klines(base: string, interval: string, pages: number, minBars: number, cutoff = Date.now(), stopWhenReady = false): Promise<Candle[] | { error: string }> {
   const gotPages: Candle[] = [];
   const span = Number.parseInt(interval, 10) * 60_000;
   let end = Math.floor(cutoff / span) * span - span;
@@ -136,7 +136,7 @@ async function klines(base: string, interval: string, pages: number, minBars: nu
       oldest = Math.min(oldest, bar.t);
       gotPages.push(bar);
     }
-    if (!Number.isFinite(oldest)) break;
+    if (!Number.isFinite(oldest) || (stopWhenReady && gotPages.length >= minBars)) break;
     end = oldest - span;
   }
   gotPages.sort((a, b) => a.t - b.t);
@@ -339,7 +339,7 @@ async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: numb
     ]),
     6,
     async ({ base, intervalMin, bars }) => {
-      const rows = await klines(base, `${intervalMin}m`, Math.ceil(bars / KLINE_PAGE_SIZE), bars, cutoff);
+      const rows = await klines(base, `${intervalMin}m`, Math.ceil(bars / 995), bars, cutoff, true);
       return { base, intervalMin, rows: "error" in rows ? [] : rows.slice(-bars) };
     },
   );

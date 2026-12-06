@@ -1778,7 +1778,9 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   let mtfNote = "No 1-minute tape was attached, so the RSI, SAR, efficiency, retest and MACD pack ran on the execution bars only.";
   if (input.fine && input.fine.series.length >= 2) {
     const names = new Map(input.fine.bases.map((base, i) => [base, input.fine!.series[i]!]));
-    const shared = input.bases.filter((base) => names.has(base));
+    const fineBases = input.bases.filter((base) => names.has(base));
+    const common = input.mid ? fineBases.filter((base) => input.mid!.bases.includes(base)) : [];
+    const shared = common.length >= 4 && common.includes("BTC") ? common : fineBases;
     if (shared.length >= 4 && shared.includes("BTC")) {
       const longFrames: NonNullable<MtfInput["longFrames"]> = [];
       if (input.intervalMin >= 15) longFrames.push({ intervalMin: input.intervalMin, bases: input.bases, series: input.series });
