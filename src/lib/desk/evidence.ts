@@ -1,0 +1,50 @@
+import { clearsNeutral, pfBetween, prefixOf } from "./coords.ts";
+
+export interface EvidenceRule {
+  history: number;
+  last: number;
+  minPf: number;
+  lastPf: number;
+}
+
+export const LIVE_EVIDENCE: EvidenceRule = { history: 16, last: 8, minPf: 1.35, lastPf: 1.25 };
+
+export interface EvidencePrefix {
+  win: number[];
+  loss: number[];
+  wins: number[];
+  losses: number[];
+}
+
+export function evidencePrefix(nets: number[]): EvidencePrefix {
+  const sums = prefixOf(nets);
+  const wins = [0];
+  const losses = [0];
+  for (const net of nets) {
+    wins.push(wins.at(-1)! + Number(net > 0));
+    losses.push(losses.at(-1)! + Number(net < 0));
+  }
+  return { ...sums, wins, losses };
+}
+
+export function evidenceAt(prefix: EvidencePrefix, count: number, rule: EvidenceRule) {
+  const recent = count - rule.last;
+  const start = recent - rule.history;
+  const historyPf = pfBetween(prefix.win, prefix.loss, start, recent);
+  const recentPf = pfBetween(prefix.win, prefix.loss, recent, count);
+  const mixed = start >= 0 && count < prefix.wins.length &&
+    prefix.wins[recent]! - prefix.wins[start]! >= 2 &&
+    prefix.losses[recent]! - prefix.losses[start]! >= 2 &&
+    prefix.wins[count]! - prefix.wins[recent]! >= 2 &&
+    prefix.losses[count]! - prefix.losses[recent]! >= 1;
+  return { ok: mixed && clearsNeutral(historyPf, rule.minPf) && clearsNeutral(recentPf, rule.lastPf), historyPf, recentPf };
+}
+
+export function liveEvidence(nets: number[], minPf: number) {
+  if (!nets.every(Number.isFinite)) return false;
+  return evidenceAt(evidencePrefix(nets), nets.length, {
+    ...LIVE_EVIDENCE,
+    minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
+    lastPf: Math.max(LIVE_EVIDENCE.lastPf, minPf),
+  }).ok;
+}

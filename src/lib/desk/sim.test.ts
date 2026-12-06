@@ -164,3 +164,17 @@ test("incomplete or misaligned candle tapes fail explicitly", () => {
   assert.throws(() => runSim({ bases, series: [series[0]!, series[1]!.slice(1)], intervalMin: 30 }), /aligned candles/);
   assert.throws(() => runSim({ bases, series, intervalMin: 30, forwardDays: 20 }), /Not enough/);
 });
+
+
+test("evidence mode stays flat when no position qualifies, even if the reference trades", () => {
+  const bases = ["BTC", "ETH", "SOL", "DOGE"];
+  const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
+  const report = runSim({
+    bases, series, intervalMin: 30, entryPolicy: "evidence",
+    evidence: { history: 16, last: 8, minPf: 100, lastPf: 100 },
+  });
+  assert.ok(report.baseline.trades > 0);
+  assert.equal(report.book.trades, 0);
+  assert.equal(report.book.label, "FLAT");
+  assert.equal(report.passed, 0);
+});

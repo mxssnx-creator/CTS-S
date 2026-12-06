@@ -494,6 +494,22 @@ export async function bingxContract(base: string, book: BingxBook = "x02"): Prom
   return spec;
 }
 
+interface BingxOrderView {
+  status?: string;
+  avgPrice?: string;
+  executedQty?: string;
+}
+
+export function settledBingxFill(order: BingxOrderView | undefined, requested: number) {
+  const status = String(order?.status ?? "").toUpperCase();
+  if (!["FILLED", "CANCELED", "CANCELLED", "EXPIRED", "FAILED"].includes(status)) return null;
+  const qty = num(order?.executedQty);
+  const avgPrice = num(order?.avgPrice);
+  if (qty === null || qty < 0 || qty > requested + 1e-10) return null;
+  if (qty === 0) return status === "FILLED" ? null : { qty: 0, avgPrice: null };
+  return avgPrice !== null && avgPrice > 0 ? { qty, avgPrice } : null;
+}
+
 export async function bingxMarketOrder(opts: {
   keys: KeyPair;
   base: Base;
@@ -506,7 +522,7 @@ export async function bingxMarketOrder(opts: {
   mark?: number;
   /** Defaults to hedge on x02 and one-way (BOTH) on production. */
   hedge?: boolean;
-}): Promise<{ orderId: string; avgPrice: number | null; qty: number } | { error: string }> {
+}): Promise<{ orderId: string; avgPrice: number | null; qty: number } | { error: string; uncertain?: boolean }> {
   const book = opts.book ?? "x02";
   const hedge = opts.hedge ?? book === "x02";
   const spec = await bingxContract(opts.base, book);
@@ -526,18 +542,29 @@ export async function bingxMarketOrder(opts: {
   };
   if (opts.reduceOnly && !hedge) fields.reduceOnly = "true";
   const res = await bingxSignedPost(book, "/openApi/swap/v2/trade/order", opts.keys, fields);
-  if ("error" in res) return res;
+  if ("error" in res) return { error: res.error, uncertain: true };
   const orderId = orderIdFromText(res.text);
-  let json: { code?: number; msg?: string; data?: { order?: { avgPrice?: string; price?: string; status?: string } } };
+  let json: { code?: number; msg?: string; data?: { order?: BingxOrderView } };
   try {
     json = JSON.parse(res.text) as typeof json;
   } catch {
-    return { error: "order was not JSON" };
+    return { error: "order response was not JSON", uncertain: true };
   }
-  if (res.status >= 400 || json.code !== 0) return { error: json.msg || `HTTP ${res.status}` };
-  if (!orderId) return { error: "order id was not an exact string" };
-  const avg = num(json.data?.order?.avgPrice) ?? num(json.data?.order?.price);
-  return { orderId, avgPrice: avg && avg > 0 ? avg : null, qty };
+  if (res.status >= 400 || json.code !== 0) {
+    return { error: json.msg || `HTTP ${res.status}`, uncertain: res.status >= 500 };
+  }
+  if (!orderId) return { error: "order id was not an exact string", uncertain: true };
+  const acknowledged = settledBingxFill(json.data?.order, qty);
+  if (acknowledged) return { orderId, ...acknowledged };
+  for (const delay of [0, 250, 750]) {
+    if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    const current = await bingxOrder(opts.keys, book, opts.base, orderId);
+    if (!("error" in current)) {
+      const confirmed = settledBingxFill(current, qty);
+      if (confirmed) return { orderId, ...confirmed };
+    }
+  }
+  return { error: `order ${orderId} requires exchange reconciliation`, uncertain: true };
 }
 
 export async function bingxOrder(
@@ -545,21 +572,20 @@ export async function bingxOrder(
   book: BingxBook,
   base: string,
   orderId: string,
-): Promise<{ status: string; avgPrice: number | null } | { error: string }> {
+): Promise<BingxOrderView | { error: string }> {
   const res = await bingxSignedGet(book, "/openApi/swap/v2/trade/order", keys, {
     orderId,
     symbol: `${base}-USDT`,
   });
   if ("error" in res) return res;
-  let json: { code?: number; msg?: string; data?: { order?: { status?: string; avgPrice?: string } } };
+  let json: { code?: number; msg?: string; data?: { order?: BingxOrderView } };
   try {
     json = JSON.parse(res.text) as typeof json;
   } catch {
     return { error: "order query was not JSON" };
   }
   if (res.status >= 400 || json.code !== 0) return { error: json.msg || `HTTP ${res.status}` };
-  const status = String(json.data?.order?.status ?? "");
-  return { status, avgPrice: num(json.data?.order?.avgPrice) };
+  return json.data?.order ?? { error: "order details unknown" };
 }
 
 export async function bybitSigned<T>(opts: {

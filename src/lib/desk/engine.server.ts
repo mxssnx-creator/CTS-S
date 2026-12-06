@@ -1,3 +1,4 @@
+import { liveEvidence, LIVE_EVIDENCE } from "./evidence";
 import { DEFAULT_SETTINGS, clampSettings, venueCost } from "./settings";
 import { runSelfTests } from "./selftest";
 import {
@@ -86,6 +87,8 @@ interface Pos {
   baseDist: number;
   trail: TrailMode;
   pairId: string;
+  evidence?: { key: string; paper: boolean; net: number; valid: boolean };
+  reconcilePending?: boolean;
 }
 
 interface VenueRt {
@@ -153,6 +156,7 @@ interface Desk {
   firstFillDay: string;
   lock: boolean;
   closedNets: number[];
+  executionEvidence: Map<string, { ts: number; net: number }[]>;
   mids: Partial<Record<Base, number[]>>;
   rets: Partial<Record<Base, number[]>>;
   /** Closed and current 1-minute bars. The open minute is dropped before a pack read. */
@@ -236,6 +240,7 @@ function createDesk(): Desk {
     firstFillDay: "",
     lock: false,
     closedNets: [],
+    executionEvidence: new Map(),
     mids: {},
     rets: {},
     minutes: {},
@@ -294,6 +299,53 @@ function equityOf(d: Desk): number {
   return d.cash + u;
 }
 
+const EVIDENCE_MAX_AGE_MS = 14 * 86_400_000;
+const EVIDENCE_LIMIT = LIVE_EVIDENCE.history + LIVE_EVIDENCE.last;
+
+function executionKey(d: Desk, venue: VenueId, base: Base, side: Side, strategy: string) {
+  const s = d.settings;
+  const venueSettings = venue === "bingx" ? [s.bingxEnv, s.bingxTaker, s.bingxMaker] : [s.bybitTaker, s.bybitMaker];
+  return JSON.stringify([venue, base, side, strategy, ...venueSettings, s.stopLoss,
+    s.holdMin, s.trailMode, s.trailDyn, s.tp1, s.tp2, s.tp3, s.tp1Frac, s.tp2Frac,
+    s.slipOfFees, s.leverage, s.maxPerTrade, s.gate, s.maxSlippage, s.maxSpreadBps]);
+}
+
+function eligibleEvidence(d: Desk, key: string, now: number) {
+  const rows = d.executionEvidence.get(key) ?? [];
+  const recent = rows.filter(({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now);
+  return liveEvidence(recent.map(({ net }) => net), d.settings.minPf);
+}
+
+function accrueEvidence(d: Desk, p: Pos, qty: number, price: number | null, final: boolean) {
+  const evidence = p.evidence;
+  if (!evidence) return;
+  if (price === null || !Number.isFinite(price) || price <= 0) evidence.valid = false;
+  else {
+    const { taker } = venueCost(d.settings, p.venue);
+    evidence.net += upnl(p.side, p.entry, price, qty) - price * qty * taker * (1 + d.settings.slipOfFees);
+  }
+  if (!final) return;
+  if (!evidence.paper) {
+    // Signed profits cannot qualify a lane. An adverse or unverified close revokes its paper qualification.
+    if (!evidence.valid || evidence.net <= 0) d.executionEvidence.delete(evidence.key);
+    return;
+  }
+  if (!evidence.valid || !Number.isFinite(evidence.net)) return;
+  const ts = Date.now();
+  const prior = d.executionEvidence.get(evidence.key) ?? [];
+  d.executionEvidence.set(evidence.key, [...prior, { ts, net: evidence.net }].slice(-EVIDENCE_LIMIT));
+  if (d.executionEvidence.size > 2_000) {
+    for (const [key, rows] of d.executionEvidence) {
+      if ((rows.at(-1)?.ts ?? 0) < ts - EVIDENCE_MAX_AGE_MS) d.executionEvidence.delete(key);
+    }
+    while (d.executionEvidence.size > 2_000) {
+      const oldest = d.executionEvidence.keys().next().value;
+      if (oldest === undefined) break;
+      d.executionEvidence.delete(oldest);
+    }
+  }
+}
+
 function keyOf(venue: VenueId, base: Base): string {
   return `${venue}:${base}`;
 }
@@ -301,6 +353,7 @@ function keyOf(venue: VenueId, base: Base): string {
 function heal(d: Desk) {
   d.settings = clampSettings({ ...DEFAULT_SETTINGS, ...d.settings });
   if (!d.closedNets) d.closedNets = [];
+  if (!d.executionEvidence) d.executionEvidence = new Map();
   if (!d.mids) d.mids = {};
   if (!d.rets) d.rets = {};
   if (!d.minutes) d.minutes = {};
@@ -731,8 +784,9 @@ async function consider(d: Desk, base: Base) {
     agent(d, "VAULT", `${base} ${kind} → ${lean}`, "run");
   }
   const axis = sequentialOnNets(d.closedNets, d.settings.longN, d.settings.shortN, d.settings.lastN, d.settings.minPf, true);
-  if (!axis.ok) {
-    const reason = `axis ${axis.stage} below min PF ${d.settings.minPf}`;
+  const proofKey = executionKey(d, venue, base, lean, kind);
+  if (d.mode === "LIVE" && (venue !== "bingx" || !eligibleEvidence(d, proofKey, Date.now()))) {
+    const reason = "strategy execution evidence below minimum";
     log(d, `SKIP ${venue.toUpperCase()} ${base} ${reason}`);
     countSkip(d, reason);
     return;
@@ -748,7 +802,7 @@ async function consider(d: Desk, base: Base) {
     countSkip(d, "axis count");
     return;
   }
-  const requested = axisFraction(d.settings.maxPerTrade, axis.passed, d.settings.axisVolume);
+  const requested = axisFraction(d.settings.maxPerTrade, axis.ok ? axis.passed : 0, d.settings.axisVolume);
 
   const bookR = venue === "bingx" ? await bingxBook(base) : await bybitBook(base);
   const fundR = venue === "bingx" ? await bingxFunding(base) : { error: "bybit funding not read on this tick" as const };
@@ -859,7 +913,7 @@ async function consider(d: Desk, base: Base) {
   let qty = qty0;
   let fillPx = walk.vwap;
   if (d.mode === "LIVE") {
-    const live = await sendLive(d, venue, base, decision.side, qty, walk.vwap);
+    const live = await sendLive(d, venue, base, decision.side, qty, executionKey(d, venue, base, decision.side, kind), walk.vwap);
     if ("error" in live) {
       log(d, `ERROR LIVE ${venue.toUpperCase()} ${base} ${live.error}`, "down");
       agent(d, "FLASH", live.error, "down");
@@ -899,6 +953,8 @@ async function consider(d: Desk, base: Base) {
     baseDist: Math.abs(fillPx - stop),
     trail: trailFor(d),
     pairId: "",
+    evidence: { key: executionKey(d, venue, base, decision.side, kind), paper: d.mode === "PAPER",
+      net: -fee * (1 + d.settings.slipOfFees), valid: true },
   };
   d.positions.push(pos);
   if (decision.side === "long") d.longs += 1;
@@ -926,68 +982,89 @@ async function sendLive(
   base: Base,
   side: Side,
   qty: number,
+  proofKey: string,
   mark?: number,
 ): Promise<{ ok: true; qty: number; avgPrice: number | null } | { error: string }> {
+  if (d.mode !== "LIVE" || d.killed || venue !== "bingx" || !eligibleEvidence(d, proofKey, Date.now())) {
+    return { error: "strategy execution evidence below minimum" };
+  }
   if (d.liveMax === null) return { error: "live cap unknown" };
   if (equityOf(d) > d.liveMax * 1.02 && d.cash > d.liveMax) {
     return { error: "equity above the typed cap" };
   }
-  if (venue === "bingx") {
-    const keys = d.keys.bingx;
-    if (!keys) return { error: "bingx key missing" };
-    const book = bingxBookOf(d.settings.bingxEnv);
-    const { bingxMarketOrder } = await import("./venues.server");
-    const r = await bingxMarketOrder({
-      keys,
-      base,
-      side: side === "long" ? "BUY" : "SELL",
-      qty,
-      reduceOnly: false,
-      book,
-      mark,
-      hedge: book === "x02",
-    });
-    if ("error" in r) return r;
-    if (r.avgPrice === null) return { error: `order ${r.orderId} fill price unknown` };
-    return { ok: true, qty: r.qty, avgPrice: r.avgPrice };
-  }
-  const keys = d.keys.bybit;
-  if (!keys) return { error: "bybit key missing" };
-  const body = JSON.stringify({
-    category: "linear",
-    symbol: `${base}USDT`,
-    side: side === "long" ? "Buy" : "Sell",
-    orderType: "Market",
-    qty: String(qty),
+  const keys = d.keys.bingx;
+  if (!keys) return { error: "bingx key missing" };
+  const book = bingxBookOf(d.settings.bingxEnv);
+  const { bingxMarketOrder } = await import("./venues.server");
+  const r = await bingxMarketOrder({
+    keys,
+    base,
+    side: side === "long" ? "BUY" : "SELL",
+    qty,
     reduceOnly: false,
+    book,
+    mark,
+    hedge: book === "x02",
   });
-  const r = await bybitSigned({ keys, method: "POST", path: "/v5/order/create", body });
-  if ("error" in r) return r;
-  return { ok: true, qty, avgPrice: null };
+  if ("error" in r) {
+    if (r.uncertain) {
+      d.killed = true;
+      d.killReason = r.error;
+      d.executionEvidence.delete(proofKey);
+    }
+    return r;
+  }
+  if (!(r.qty > 0) || r.avgPrice === null) return { error: `order ${r.orderId} closed without a fill` };
+  return { ok: true, qty: r.qty, avgPrice: r.avgPrice };
 }
 
-async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine["tone"], alreadyReduced = false) {
+interface Reduction {
+  qty: number;
+  avgPrice: number | null;
+}
+
+function creditExit(d: Desk, position: Pos, price: number, qty: number, signed: boolean) {
+  const pnl = upnl(position.side, position.entry, price, qty);
+  const cost = venueCost(d.settings, position.venue);
+  const fee = price * qty * (signed ? cost.taker : cost.maker + cost.slip);
+  const net = pnl - fee;
+  d.cash += net;
+  d.fees += fee;
+  d.realized += net;
+  return net;
+}
+
+async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine["tone"], priorReduction?: Reduction) {
   if (!d.positions.some((x) => x.id === p.id)) return;
   const book = d.books[keyOf(p.venue, p.base)];
   const levels = book ? (p.side === "long" ? book.bids : book.asks) : [];
   const touch = p.side === "long" ? (mark) : mark;
   const walked = walkBook(p.side === "long" ? "sell" : "buy", p.qty, levels, d.settings.maxSlippage, touch);
-  const px = walked.ok ? walked.vwap : mark;
+  let px = walked.ok ? walked.vwap : mark;
   const slipNote = walked.ok ? `slip ${(walked.slip * 100).toFixed(2)}%` : "book walk unknown, last price";
-  if (d.mode === "LIVE" && !alreadyReduced) {
-    const closed = await sendReduce(d, p, p.qty);
+  let proofPrice: number | null = p.evidence?.paper && walked.ok && book &&
+    Date.now() - book.ts <= 12_000 ? walked.vwap : null;
+  if (d.mode === "LIVE") {
+    const closed = priorReduction ?? await sendReduce(d, p, p.qty);
     if ("error" in closed) {
       log(d, `ERROR close ${p.base} ${closed.error} · local book still shows the position`, "kill");
       return;
     }
+    if (!(closed.qty > 0)) return;
+    proofPrice = closed.avgPrice;
+    px = proofPrice ?? px;
+    if (closed.qty + 1e-12 < p.qty) {
+      accrueEvidence(d, p, closed.qty, proofPrice, false);
+      creditExit(d, p, px, closed.qty, true);
+      const oldQty = p.qty;
+      p.qty = Number((p.qty - closed.qty).toFixed(12));
+      p.margin *= p.qty / oldQty;
+      log(d, `EXIT ${p.base} partial exchange close · ${p.qty} remaining`, "warn");
+      return;
+    }
   }
-  const pnl = upnl(p.side, p.entry, px, p.qty);
-  const exitCost = venueCost(d.settings, p.venue);
-  const fee = px * p.qty * (exitCost.maker + exitCost.slip);
-  const net = pnl - fee;
-  d.cash += net;
-  d.fees += fee;
-  d.realized += net;
+  accrueEvidence(d, p, p.qty, proofPrice, true);
+  const net = creditExit(d, p, px, p.qty, d.mode === "LIVE");
   d.trades += 1;
   const lost = net < 0;
   if (lost) d.losses += 1;
@@ -1054,6 +1131,14 @@ async function takeTier(d: Desk, p: Pos, mark: number) {
     return;
   }
   let cut = cut0;
+  let proofPrice: number | null = null;
+  if (p.evidence?.paper) {
+    const book = d.books[keyOf(p.venue, p.base)];
+    if (book && Date.now() - book.ts <= 12_000) {
+      const walk = walkBook(p.side === "long" ? "sell" : "buy", cut, p.side === "long" ? book.bids : book.asks, d.settings.maxSlippage, mark);
+      if (walk.ok) proofPrice = walk.vwap;
+    }
+  }
   if (d.mode === "LIVE") {
     const closed = await sendReduce(d, p, cut);
     if ("error" in closed) {
@@ -1062,22 +1147,18 @@ async function takeTier(d: Desk, p: Pos, mark: number) {
     }
     if (!(closed.qty > 0)) return;
     if (closed.qty + 1e-12 >= p.qty) {
-      await flatten(d, p, mark, `tier ${p.tier + 1}`, "up", true);
+      await flatten(d, p, mark, `tier ${p.tier + 1}`, "up", closed);
       return;
     }
     cut = closed.qty;
+    proofPrice = closed.avgPrice;
   }
-  const pnl = upnl(p.side, p.entry, mark, cut);
-  const exitCost = venueCost(d.settings, p.venue);
-  const fee = mark * cut * (exitCost.maker + exitCost.slip);
-  const net = pnl - fee;
-  d.cash += net;
-  d.fees += fee;
-  d.realized += net;
+  accrueEvidence(d, p, cut, proofPrice, false);
+  const net = creditExit(d, p, proofPrice ?? mark, cut, d.mode === "LIVE");
   d.closedNets.push(net);
   if (d.closedNets.length > 80) d.closedNets.splice(0, d.closedNets.length - 80);
   const prevQty = p.qty;
-  p.qty = roundQty(mark, p.qty - cut);
+  p.qty = Number((p.qty - cut).toFixed(12));
   if (prevQty > 0) p.margin = p.margin * (p.qty / prevQty);
   p.tier += 1;
   if (p.tier === 1) p.stop = p.entry;
@@ -1085,7 +1166,8 @@ async function takeTier(d: Desk, p: Pos, mark: number) {
   agent(d, "CASHOUT", `${p.base} tier ${p.tier} banked`, "run");
 }
 
-async function sendReduce(d: Desk, p: Pos, qty: number): Promise<{ qty: number } | { error: string }> {
+async function sendReduce(d: Desk, p: Pos, qty: number): Promise<Reduction | { error: string }> {
+  if (p.reconcilePending) return { error: "exchange reconciliation pending" };
   if (p.venue === "bingx" && d.keys.bingx) {
     const book = bingxBookOf(d.settings.bingxEnv);
     const { bingxMarketOrder } = await import("./venues.server");
@@ -1100,7 +1182,16 @@ async function sendReduce(d: Desk, p: Pos, qty: number): Promise<{ qty: number }
       mark,
       hedge: book === "x02",
     });
-    return "error" in r ? r : { qty: r.qty };
+    if ("error" in r) {
+      if (r.uncertain) {
+        p.reconcilePending = true;
+        d.killed = true;
+        d.killReason = r.error;
+        if (p.evidence) d.executionEvidence.delete(p.evidence.key);
+      }
+      return r;
+    }
+    return { qty: r.qty, avgPrice: r.avgPrice };
   }
   if (p.venue === "bybit" && d.keys.bybit) {
     const body = JSON.stringify({
@@ -1112,7 +1203,7 @@ async function sendReduce(d: Desk, p: Pos, qty: number): Promise<{ qty: number }
       reduceOnly: true,
     });
     const r = await bybitSigned({ keys: d.keys.bybit, method: "POST", path: "/v5/order/create", body });
-    return "error" in r ? r : { qty };
+    return "error" in r ? r : { qty, avgPrice: null };
   }
   return { error: "live key missing" };
 }
@@ -1177,6 +1268,7 @@ async function kill(d: Desk, reason: string) {
 
 async function scanArb(d: Desk) {
   if (d.killed || d.pauseUntil > Date.now()) return;
+  if (d.mode === "LIVE") return;
   if (!d.bingx.ok || !d.bybit.ok) {
     if (Date.now() - d.arbLogAt > 60_000) {
       d.arbLogAt = Date.now();
@@ -1203,19 +1295,10 @@ async function scanArb(d: Desk) {
     const margin = Math.max(0, equityOf(d)) * requested * 0.5;
     if (!(margin > 1)) return;
     const openLeg = async (venue: VenueId, side: Side, px0: number) => {
-      let qty = roundQty(px0, (margin * d.settings.leverage) / px0);
+      const qty = roundQty(px0, (margin * d.settings.leverage) / px0);
       if (!(qty > 0)) return;
-      let px = px0;
+      const px = px0;
       const entryCost = venueCost(d.settings, venue);
-      if (d.mode === "LIVE") {
-        const live = await sendLive(d, venue, base, side, qty, px);
-        if ("error" in live) {
-          log(d, `ERROR ARB ${venue.toUpperCase()} ${base} ${live.error}`, "down");
-          return;
-        }
-        qty = live.qty;
-        if (live.avgPrice && live.avgPrice > 0) px = live.avgPrice;
-      }
       const fee = px * qty * entryCost.taker;
       d.cash -= fee;
       d.fees += fee;
@@ -1429,9 +1512,13 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
           snapshot: snapshot(),
         };
       }
-      if (!d.keys.bingx && !d.keys.bybit) {
+      if (d.positions.length) {
         d.pendingLive = null;
-        return { ok: false, say: "No trade key is stored. We stay in PAPER.", snapshot: snapshot() };
+        return { ok: false, say: "Close open paper positions before switching modes.", snapshot: snapshot() };
+      }
+      if (!d.keys.bingx) {
+        d.pendingLive = null;
+        return { ok: false, say: "A BingX trade key is required for evidence-gated entry.", snapshot: snapshot() };
       }
       if (d.keys.bingx) {
         const book = bingxBookOf(d.settings.bingxEnv);
@@ -1463,6 +1550,10 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
             snapshot: snapshot(),
           };
         }
+      }
+      if (d.positions.length) {
+        d.pendingLive = null;
+        return { ok: false, say: "Paper positions opened while the connection was checked. Close them before switching modes.", snapshot: snapshot() };
       }
       d.mode = "LIVE";
       d.liveMax = parsed.amount;
@@ -1527,17 +1618,17 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
       const { rankModeOf, rankLabel } = await import("./universe");
       const s = d.settings;
       const mode = rankModeOf(s.rankMode);
-      const hist = await loadSwapHistory({ symbolCount: s.symbolCount, rankMode: mode, forwardDays: s.forwardDays });
+      const hist = await loadSwapHistory({ symbolCount: s.symbolCount, rankMode: mode, forwardDays: s.forwardDays, includePack: false });
       if ("error" in hist) return { ok: false, say: hist.error, snapshot: snapshot() };
       const sim = await runSimAsync({
         ...hist,
+        entryPolicy: "evidence",
         taker: Math.max(s.bingxTaker, s.bybitTaker),
         slipOfFees: s.slipOfFees,
         minPf: s.minPf,
         pfOrderRatio: s.pfOrderRatio,
         volumeRatio: s.volumeRatio,
         axisVolume: s.axisVolume,
-        fine: "fine" in hist ? hist.fine : undefined,
         dynRatio: s.trailDyn,
         longN: s.longN,
         shortN: s.shortN,

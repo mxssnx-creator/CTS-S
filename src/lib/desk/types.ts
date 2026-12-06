@@ -244,6 +244,7 @@ export interface SimFill {
   net: number;
   reason: string;
   lane?: string;
+  notional?: number;
   stopRate?: number;
   targetRate?: number;
 }

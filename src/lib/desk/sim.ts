@@ -1,3 +1,4 @@
+import { evidenceAt, evidencePrefix, type EvidenceRule } from "./evidence.ts";
 import type { SimFill, SimGate, SimHour, SimLane, SimReport, SimStage, SimStats, Side } from "./types.ts";
 import {
   AXIS_VOLUME,
@@ -64,10 +65,12 @@ export interface SimInput extends ReplayRisk {
   rankLabel?: string;
   keepAll?: boolean;
   /** Compare the sequential gate with a lane qualified on chronological fit and validation. */
-  entryPolicy?: "windows" | "validated";
+  entryPolicy?: "windows" | "validated" | "evidence";
+  evidence?: EvidenceRule;
+  researchSignals?: boolean;
 }
 
-type TypeId = "mom" | "rev" | "brk" | "pull" | "xsec" | "arb" | "sqz" | "rel" | "stretch" | "rsi" | "sar" | "eff" | "retest" | "macd";
+type TypeId = "mom" | "rev" | "brk" | "pull" | "xsec" | "arb" | "sqz" | "rel" | "stretch" | "rsi" | "sar" | "eff" | "retest" | "macd" | "reclaim" | "rsifade";
 type SideMode = "both" | "long" | "short";
 
 interface Config {
@@ -143,6 +146,7 @@ interface DeskTrade {
   hour: number;
   reason: string;
   lane: string;
+  notional: number;
   entryTs?: number;
   exitTs?: number;
   stopRate: number;
@@ -440,7 +444,7 @@ function isPack(type: TypeId): boolean {
   return PACK.includes(type);
 }
 
-function configs(volumeScale: number, dynDefault: number, packOnly = false): Config[] {
+function configs(volumeScale: number, dynDefault: number, packOnly = false, research = false): Config[] {
   const trails: { trail: TrailMode; dynRatio: number }[] = [
     { trail: "off", dynRatio: 0 },
     { trail: "fixed", dynRatio: 0 },
@@ -482,6 +486,17 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false): Con
         trail: "dyn",
         dynRatio,
       });
+    }
+  }
+  if (research && !packOnly) {
+    for (const type of ["reclaim", "rsifade"] as const) {
+      for (const lookback of LOOKBACKS) {
+        for (const side of SIDES) {
+          for (const profile of PROFILES) {
+            for (const trail of trails) push({ type, lookback, side, ...profile, ...trail });
+          }
+        }
+      }
     }
   }
   const pack: { type: TypeId; lookback: number; stopAtr: number; tpAtr: number; hold: number; param: number }[] = [
@@ -568,6 +583,19 @@ function signalAt(m: Market, cfg: Config, i: number): Sig | null {
     } else if (cfg.type === "pull") {
       if (up && r < -0.55 * atrPct && btcRet > -0.02) side = "long";
       else if (down && r > 0.55 * atrPct && btcRet < 0.02) side = "short";
+    } else if (cfg.type === "reclaim") {
+      const prev = m.close[b]?.[i - 2];
+      const prevEma = m.emaF[b]?.[i - 2];
+      if (!finite(prev) || !finite(prevEma) || !finite(rh)) return null;
+      if (up && r > 0 && rh > 0 && prev <= prevEma && px > ef && btcRet > -0.01) side = "long";
+      else if (down && r < 0 && rh < 0 && prev >= prevEma && px < ef && btcRet < 0.01) side = "short";
+    } else if (cfg.type === "rsifade") {
+      const prev = m.rsi[8]?.[b]?.[i - 2];
+      const now = m.rsi[8]?.[b]?.[i - 1];
+      const band = lb === 8 ? 25 : lb === 16 ? 30 : 35;
+      if (!finite(prev) || !finite(now) || Math.abs(ef - es) > 1.4 * atr) return null;
+      if (prev <= band && now > band && r < 0 && btcRet > -0.015) side = "long";
+      else if (prev >= 100 - band && now < 100 - band && r > 0 && btcRet < 0.015) side = "short";
     } else if (cfg.type === "arb") {
       const benchmark = rets[m.btc]?.[i];
       if (!finite(benchmark)) return null;
@@ -929,6 +957,7 @@ interface GatePick {
   loPf: number;
   recentPf: number;
   validated?: boolean;
+  evidenceRows?: ClosedTrade[];
   fit: ClosedTrade[];
   val: ClosedTrade[];
 }
@@ -1623,7 +1652,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const shortGrid = uniqNums([...SHORT_GRID, shortN]);
   const lastGrid = uniqNums([...LAST_GRID, lastN]);
   const posGrid = uniqNums(input.posNeeds ?? POS_GRID.filter((quorum) => quorum >= posNeed0));
-  const all = configs(volumeScale, dynDefault);
+  const all = configs(volumeScale, dynDefault, false, input.researchSignals);
   const reject: Rejections = { thin: 0, pnl: 0, recent: 0, hours: 0, spike: 0, shut: 0 };
   const lanes: LaneBook[] = [];
   for (const cfg of all) {
@@ -1638,6 +1667,8 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const grid = longGrid.length * shortGrid.length * lastGrid.length * posGrid.length * MIN_PF_LIFT.length;
   let passed = 0;
   const laneBest = new Map<number, GatePick>();
+  const evidenceRule = input.entryPolicy === "evidence" ?
+    input.evidence ?? { history: 16, last: 8, minPf: 1.25, lastPf: 1.15 } : null;
   const eligible: number[] = [];
   lanes.forEach((lane, idx) => {
     if (countClosedBefore(lane.exitBars, preEnd) >= 8) eligible.push(idx);
@@ -1647,6 +1678,32 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     const raw = rawOf(lane, fitEnd, preEnd, equity0, minPf0);
     if (raw.fail) {
       reject[raw.fail] += 1;
+      continue;
+    }
+    if (evidenceRule) {
+      const prefix = evidencePrefix(lane.trades.map((trade) => trade.net));
+      let tradeIndex = 0;
+      const evidenceRows = lane.trades.filter((trade) => {
+        const closed = tradeIndex++;
+        return trade.entryBar >= fitEnd &&
+          evidenceAt(prefix, closed, evidenceRule).ok &&
+          (lane.posCounts[closed] ?? 0) >= posNeed0;
+      });
+      const heldRows = evidenceRows.filter((trade) => trade.exitBar < preEnd);
+      const val = statsOf(heldRows, equity0);
+      const held = Math.min(raw.recentPf, raw.valPf, raw.fitPf, val.pf);
+      if (val.trades >= 4 && val.net > 0 && val.winHours / val.hours >= 0.5 &&
+          clearsNeutral(held, Math.max(minPf0, 1.25))) {
+        const score = pfOrderScore(Math.min(held, 1.8), val.trades, ratio) -
+          Math.log1p(val.maxDd / val.net);
+        laneBest.set(li, {
+          lane: li, score, loPf: held, recentPf: raw.recentPf, longN: evidenceRule.history,
+          shortN: 0, lastN: evidenceRule.last, posNeed: posNeed0, minPf: evidenceRule.minPf,
+          fit: raw.fit, val: heldRows, evidenceRows,
+        });
+        passed++;
+      }
+      yield;
       continue;
     }
     if (input.entryPolicy === "validated") {
@@ -1682,7 +1739,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     if (!laneBest.has(li)) reject.shut += 1;
     yield;
   }
-  const candidates = (input.entryPolicy === "validated" ? 1 : grid) * all.length;
+  const candidates = (input.entryPolicy === "validated" || evidenceRule ? 1 : grid) * all.length;
 
   const famBest = new Map<string, GatePick>();
   for (const cand of laneBest.values()) {
@@ -1706,7 +1763,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
 
   let coordinated: SimStats | null = null;
   let gate: SimGate | null = null;
-  let bookTrades: DeskTrade[] = baseFwd.map((t) => ({ ...t, lane: baseLane.cfg.id }));
+  let bookTrades: DeskTrade[] = baseFwd.map((t) => ({ ...t, lane: baseLane.cfg.id, notional }));
   let stages: SimStage[] = [];
   let mode: "baseline" | "coordinated" = "baseline";
   let label = BASELINE_ID;
@@ -1725,11 +1782,13 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
       const lane = lanes[cand.lane]!;
       const scale = (scales[k] ?? 1) / totalScale;
       const step = Math.max(4, dayBars >> 1);
-      const rows = cand.validated
+      const rows = cand.evidenceRows
+        ? cand.evidenceRows.filter((trade) => trade.entryBar >= preEnd).map((trade) => ({ ...trade, net: trade.net * scale }))
+        : cand.validated
         ? sliceRows(lane, preEnd, nBars).map((trade) => ({ ...trade, net: trade.net * scale }))
         : gatedRows(lane, preEnd, nBars, cand.longN, cand.shortN, cand.lastN, cand.minPf, cand.posNeed, scale);
-      for (const t of rows) fwd.push({ ...t, lane: lane.cfg.id });
-      if (!cand.validated) {
+      for (const t of rows) fwd.push({ ...t, lane: lane.cfg.id, notional: notional * scale });
+      if (!cand.validated && !cand.evidenceRows) {
         fwdStages.push(
           ...stageMarks(lane, preEnd, nBars, m.t, cand.longN, cand.shortN, cand.lastN, cand.minPf, cand.posNeed, step),
         );
@@ -1745,7 +1804,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     const valStats = statsOf(best.val, equity0);
     const fitStats = statsOf(best.fit, equity0);
     const lead = lanes[best.lane]!.cfg;
-    gate = best.validated ? null : {
+    gate = best.validated || best.evidenceRows ? null : {
       n: best.longN,
       minPf: best.minPf,
       stageBars: Math.max(4, dayBars >> 1),
@@ -1769,14 +1828,16 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   } else {
     const fit = statsOf(sliceRows(baseLane, WARMUP, fitEnd), equity0);
     const val = statsOf(sliceRows(baseLane, fitEnd, preEnd), equity0);
-    if (![fit, val].every((stats) => stats.trades >= 6 && stats.net > 0 && clearsNeutral(stats.pf, Math.max(minPf0, 1.25)))) {
+    if (evidenceRule || ![fit, val].every((stats) => stats.trades >= 6 && stats.net > 0 && clearsNeutral(stats.pf, Math.max(minPf0, 1.25)))) {
       bookTrades = [];
       label = "FLAT";
     }
   }
 
-  let mtfNote = "No 1-minute tape was attached, so the RSI, SAR, efficiency, retest and MACD pack ran on the execution bars only.";
-  if (input.fine && input.fine.series.length >= 2) {
+  let mtfNote = evidenceRule
+    ? "Evidence-qualified execution only uses the requested execution bars. The separate multi-timeframe pack cannot bypass this gate."
+    : "No 1-minute tape was attached, so the RSI, SAR, efficiency, retest and MACD pack ran on the execution bars only.";
+  if (!evidenceRule && input.fine && input.fine.series.length >= 2) {
     const names = new Map(input.fine.bases.map((base, i) => [base, input.fine!.series[i]!]));
     const fineBases = input.bases.filter((base) => names.has(base));
     const common = input.mid ? fineBases.filter((base) => input.mid!.bases.includes(base)) : [];
@@ -1833,6 +1894,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
             hour: t.hour,
             reason: t.reason,
             lane: t.lane,
+            notional: notional * scale,
             stopRate: t.stopRate,
             targetRate: t.targetRate,
           });
@@ -1843,7 +1905,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
             mode = "coordinated";
             label = pack.label;
           } else {
-            bookTrades = [...bookTrades.map((trade) => ({ ...trade, net: trade.net * (1 - packShare) })), ...extra].sort((a, b) => a.exitBar - b.exitBar || (a.exitTs ?? m.t[a.exitBar]!) - (b.exitTs ?? m.t[b.exitBar]!) || a.entryBar - b.entryBar);
+            bookTrades = [...bookTrades.map((trade) => ({ ...trade, net: trade.net * (1 - packShare), notional: trade.notional * (1 - packShare) })), ...extra].sort((a, b) => a.exitBar - b.exitBar || (a.exitTs ?? m.t[a.exitBar]!) - (b.exitTs ?? m.t[b.exitBar]!) || a.entryBar - b.entryBar);
             label = `${label} + ${pack.label}`;
           }
           mtfNote = `${pack.note} Forward closes whose pre-history ended before this window were added under the Axis sleeve.`;
@@ -1904,6 +1966,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     net: round2(t.net),
     reason: t.reason,
     lane: t.lane,
+    notional: t.notional,
     stopRate: t.stopRate,
     targetRate: t.targetRate,
   }));
@@ -1923,7 +1986,9 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     `Profit factor and order count share one score. The PF:orders ratio is ${ratio} (1–10, default 4). The score uses the worse of validation, the recent half, and the gated slice, and it caps the factor at 1.8 so a blow-off cannot outrank a busy book that is already well above 1. Axis volume is ${axisVol.toFixed(2)} and keeps at least 68% of a two-sleeve book. Signal families stay smaller.`,
     mtfNote,
     `Round-trip cost is ${(costRate * 100).toFixed(3)}% with slippage at ${(slipOfFees * 100).toFixed(0)}% of those fees. Stop and target must clear ${minDistMult}× that cost. Stops above ${((input.maxStopRate ?? 0.05) * 100).toFixed(2)}% of entry are skipped. Trailing updates apply to the next candle. If a bar hits both, the stop is the fill. The indication pack may lift a stop to that floor so a 1-minute bar is still allowed to trade.`,
-    best?.validated
+    evidenceRule
+      ? `Execution evidence uses ${evidenceRule.history} older and ${evidenceRule.last} recent completed trades at PF ${evidenceRule.minPf} and ${evidenceRule.lastPf}. Selected lanes require four gated validation closes. The position quorum is ${posNeed0} of four. ${fitNote}`
+      : best?.validated
       ? `Selected on completed fit and validation trades. Held PF ${fmtPf(best.loPf)}. ${fitNote}`
       : gate
       ? `Gate min PF ${gate.minPf}, trail ${gate.trail}. Validation PF ${gate.valPf} on ${gate.valTrades} trades, hours ${gate.valWinHours}/${gate.valHours}. ${fitNote}`

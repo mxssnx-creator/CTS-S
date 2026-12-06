@@ -12,6 +12,7 @@ export interface HistoryRequest {
   symbolCount?: number;
   rankMode?: RankMode;
   forwardDays?: number;
+  includePack?: boolean;
 }
 
 interface Book {
@@ -294,13 +295,14 @@ export async function loadSwapHistory(req: HistoryRequest = {}): Promise<History
   const mode = req.rankMode ?? "chg1h";
   const count = req.symbolCount ?? 20;
   const forwardDays = req.forwardDays ?? 5;
+  const includePack = req.includePack ?? true;
   const cutoff = Math.floor(Date.now() / 1_800_000) * 1_800_000;
-  const key = `${mode}:${Math.round(count)}:${forwardDays}:${cutoff}`;
+  const key = `${mode}:${Math.round(count)}:${forwardDays}:${cutoff}:${includePack}`;
   if (cached?.key === key) return cached.value;
   const pending = requests.get(key);
   if (pending) return pending;
 
-  const task = fetchSwapHistory(mode, count, forwardDays, cutoff);
+  const task = fetchSwapHistory(mode, count, forwardDays, cutoff, includePack);
   requests.set(key, task);
   try {
     const value = await task;
@@ -311,7 +313,7 @@ export async function loadSwapHistory(req: HistoryRequest = {}): Promise<History
   }
 }
 
-async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: number, cutoff: number): Promise<HistoryResult> {
+async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: number, cutoff: number, includePack: boolean): Promise<HistoryResult> {
   const universe = await liquidUniverse(mode);
   if ("error" in universe) return universe;
   const wanted = selectBases(universe.rows, mode, count);
@@ -329,6 +331,7 @@ async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: numb
   const aligned = align(ok, cutoff);
   if ("error" in aligned) return { error: failed.length ? `${aligned.error} ${failed.join(" · ")}` : aligned.error };
   const rank = `${rankLabel(mode)} · ${aligned.bases.length} of ${wanted.length} symbols · forced ${BASES.join(" ")} stay · extras follow ${rankLabel(mode)}`;
+  if (!includePack) return { ...aligned, intervalMin: 30, rank };
   const fineDays = forwardDays + 3;
   const fineBars = fineDays * 1440;
   const midBars = (forwardDays + 10) * 96;
