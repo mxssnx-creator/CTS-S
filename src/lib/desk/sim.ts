@@ -1,5 +1,5 @@
 import { NEW_SIGNALS, researchDirection, type Experiment } from "./research-indications.ts";
-import { evidenceAt, evidencePrefix, EXEC_SHORT_WINDOWS, positiveExecAt, REPLAY_EVIDENCE, type EvidenceRule } from "./evidence.ts";
+import { evidenceAt, evidencePrefix, EXEC_SHORT_N, positiveExecAt, REPLAY_EVIDENCE, type EvidenceRule } from "./evidence.ts";
 import type { ExecReplay, SimFill, SimGate, SimHour, SimLane, SimReport, SimStage, SimStats, Side } from "./types.ts";
 import {
   AXIS_VOLUME,
@@ -70,7 +70,6 @@ export interface SimInput extends ReplayRisk {
   /** Compare the sequential gate with a lane qualified on chronological fit and validation. */
   entryPolicy?: "windows" | "validated" | "evidence";
   evidence?: EvidenceRule;
-  execShortN?: number;
   researchSignals?: boolean;
 }
 
@@ -1691,10 +1690,6 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     minPf: Math.max(minPf0, configuredEvidence.minPf),
     lastPf: Math.max(minPf0, configuredEvidence.lastPf),
   } : null;
-  const execShortN = input.execShortN ?? 0;
-  if (!EXEC_SHORT_WINDOWS.includes(execShortN) || (execShortN && !evidenceRule)) {
-    throw new Error("Exec short requires evidence mode and a window of 0, 10, 15, 20 or 25.");
-  }
   const coordinationFloor = (floor: number, n: number) =>
     effectiveMinPf(Math.max(minPf0, floor), n, evidenceRule?.autoPf ?? false, evidenceRule?.autoMargin);
   const lanes: LaneBook[] = [];
@@ -1798,7 +1793,6 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   let baselineForwardLane = baseLane;
   if (evidenceRule) {
     for (const [index, walk] of paused) {
-      const old = lanes[index]!;
       const end = walk.next().value;
       if (index === baselineIndex) baselineForwardLane = end;
       const candidate = laneBest.get(index);
@@ -1807,28 +1801,26 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         const prefix = evidencePrefix(end.trades.map((trade) => trade.net));
         const eligible = (closed: number) => evidenceAt(prefix, closed, evidenceRule).ok &&
           (end.posCounts[closed] ?? 0) >= posNeed0;
-        candidate.preExecRows = end.trades.slice(old.trades.length).filter((trade, offset) =>
-          trade.entryBar >= preEnd && eligible(old.trades.length + offset));
-        candidate.evidenceRows = candidate.preExecRows;
-        if (execShortN) {
-          const history = end.trades.filter((_, closed) => eligible(closed));
-          const passed: ClosedTrade[] = [];
-          candidate.execInsufficient = 0;
-          candidate.execBelowPf = 0;
-          for (const side of ["long", "short"] as const) {
-            const rows = history.filter(trade => trade.side === side);
-            const sample = evidencePrefix(rows.map(trade => trade.net));
-            // Lane trades are non-overlapping. Every earlier row closed before this entry.
-            for (const [closed, row] of rows.entries()) {
-              if (row.entryBar < preEnd) continue;
-              const check = positiveExecAt(sample, closed, execShortN, evidenceRule.lastPf,
-                evidenceRule.autoPf ?? false, evidenceRule.autoMargin);
-              if (check.ok) passed.push(row);
-              else if (check.reason === "insufficient") candidate.execInsufficient++;
-              else candidate.execBelowPf++;
-            }
+        const history = { long: [] as ClosedTrade[], short: [] as ClosedTrade[] };
+        for (const [closed, trade] of end.trades.entries()) {
+          if (eligible(closed)) history[trade.side].push(trade);
+        }
+        candidate.preExecRows = [];
+        candidate.evidenceRows = [];
+        candidate.execInsufficient = 0;
+        candidate.execBelowPf = 0;
+        for (const rows of Object.values(history)) {
+          const sample = evidencePrefix(rows.map(trade => trade.net));
+          // Lane trades are non-overlapping. Every earlier row closed before this entry.
+          for (const [closed, row] of rows.entries()) {
+            if (row.entryBar < preEnd) continue;
+            candidate.preExecRows.push(row);
+            const check = positiveExecAt(sample, closed, evidenceRule.lastPf,
+              evidenceRule.autoPf ?? false, evidenceRule.autoMargin);
+            if (check.ok) candidate.evidenceRows.push(row);
+            else if (check.reason === "insufficient") candidate.execInsufficient++;
+            else candidate.execBelowPf++;
           }
-          candidate.evidenceRows = passed;
         }
         const status = block.get(index)!;
         status.forwardSignals = candidate.evidenceRows.length;
@@ -2082,7 +2074,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const incoming = [...laneBest.values()].flatMap(cand => cand.preExecRows ?? []).sort(byExit);
   const passedExec = [...laneBest.values()].flatMap(cand => cand.evidenceRows ?? []).sort(byExit);
   const exec: ExecReplay | undefined = evidenceRule ? {
-    shortN: execShortN,
+    shortN: EXEC_SHORT_N,
     qualifiedLanes: laneBest.size,
     incomingLanes: [...laneBest.values()].filter(cand => cand.preExecRows?.length).length,
     incoming: statsOf(incoming, equity0),

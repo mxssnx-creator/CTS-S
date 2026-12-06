@@ -333,7 +333,7 @@ function eligibleEvidence(d: Desk, key: string, now: number) {
   const recent = rows.filter(({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now);
   return liveEvidence(recent.map(({ net }) => net), d.settings.minPf, {
     history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
-  }, d.settings.execShortN);
+  });
 }
 
 function accrueEvidence(d: Desk, p: Pos, qty: number, price: number | null, final: boolean) {
@@ -1726,7 +1726,6 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
         entryPolicy: "evidence",
         evidence: { ...REPLAY_EVIDENCE, history: s.evidenceHistory, last: s.evidenceLast, autoPf: s.autoPf === 1 },
         blockPauseBars: s.blockPauseBars,
-        execShortN: s.execShortN,
         researchSignals: s.researchSignals === 1,
         taker: Math.max(s.bingxTaker, s.bybitTaker),
         slipOfFees: s.slipOfFees,
