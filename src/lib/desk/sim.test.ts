@@ -178,3 +178,14 @@ test("evidence mode stays flat when no position qualifies, even if the reference
   assert.equal(report.book.label, "FLAT");
   assert.equal(report.passed, 0);
 });
+
+
+test("evidence mode accounts for every lane and excludes 60-minute execution", () => {
+  const bases = ["BTC", "ETH", "SOL", "DOGE"];
+  const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
+  assert.throws(() => runSim({ bases, series, intervalMin: 60 }), /60-minute execution is disabled/);
+  const report = runSim({ bases, series, intervalMin: 30, entryPolicy: "evidence", keepAll: true });
+  assert.equal(report.lanes.length, report.processed);
+  assert.ok(report.lanes.every((lane) => lane.block));
+  assert.equal(report.lanes.filter((lane) => lane.block?.qualified).length, report.passed);
+});

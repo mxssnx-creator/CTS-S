@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { floorToContract, hedgeLeg, orderIdFromText, bingxBookOf, bingxMarketOrder, settledBingxFill } from "./venues.server.ts";
+import { floorToContract, hedgeLeg, orderIdFromText, bingxBookOf, readBingxBalance, bingxMarketOrder, settledBingxFill } from "./venues.server.ts";
 
 test("x02 is the default signed book and hedge legs match the open side", () => {
   assert.equal(bingxBookOf(1), "x02");
@@ -52,6 +52,7 @@ test("signed adapter polls settlement after one submission and never assumes req
     if (init?.method === "POST") {
       calls.push("submit");
       assert.equal(url.searchParams.get("quantity"), "1.0");
+      assert.match(url.searchParams.get("clientOrderId") ?? "", /^cts-s-[a-f0-9]{32}$/);
       if (failSubmit) throw new Error("mock transport timeout");
       return Response.json({ code: 0, data: { order: { orderID: orderId, status: "NEW", price: "99" } } });
     }
@@ -67,6 +68,27 @@ test("signed adapter polls settlement after one submission and never assumes req
   assert.deepEqual(calls, ["contracts", "submit", "query"]);
   failSubmit = true;
   const uncertain = await bingxMarketOrder(params);
-  assert.deepEqual(uncertain, { error: "mock transport timeout", uncertain: true });
+  assert.ok("error" in uncertain && uncertain.uncertain);
+  assert.match(uncertain.error, /^cts-s-[a-f0-9]{32}: mock transport timeout$/);
   assert.deepEqual(calls, ["contracts", "submit", "query", "submit"]);
+});
+
+test("production balance retries signed reads against a refreshed exchange clock", async (t) => {
+  const calls: string[] = [];
+  const server = 1_798_000_000_000;
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    const url = new URL(input);
+    assert.equal(url.host, "open-api.bingx.com");
+    if (url.pathname.endsWith("/server/time")) {
+      calls.push("clock");
+      return Response.json({ code: 0, data: { serverTime: server } });
+    }
+    assert.equal(url.pathname, "/openApi/swap/v3/user/balance");
+    assert.ok(Math.abs(Number(url.searchParams.get("timestamp")) - server) < 4000);
+    calls.push("balance");
+    if (calls.length === 2) return Response.json({ code: 109400, msg: "timestamp is invalid" });
+    return Response.json({ code: 0, data: [{ asset: "USDT", equity: "4", availableMargin: "3.8" }] });
+  });
+  assert.deepEqual(await readBingxBalance({ key: "dummy", secret: "dummy" }, "prod"), { equity: 4, availableMargin: 3.8 });
+  assert.deepEqual(calls, ["clock", "balance", "clock", "balance"]);
 });

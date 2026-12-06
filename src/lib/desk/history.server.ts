@@ -1,5 +1,5 @@
 import type { Candle } from "./sim.ts";
-import { BASES } from "./types.ts";
+import { BASES, type Base } from "./types.ts";
 import { rankLabel, selectBases, type RankMode, type UniverseRow } from "./universe.ts";
 
 const BINGX = "https://open-api.bingx.com";
@@ -159,7 +159,7 @@ export async function loadBaseMinutes(bases: string[]): Promise<{ base: string; 
   return out;
 }
 
-async function liquidUniverse(mode: RankMode): Promise<{ rows: UniverseRow[]; note: string } | { error: string }> {
+async function liquidUniverse(mode: RankMode, count: number): Promise<{ rows: UniverseRow[]; note: string } | { error: string }> {
   const res = await getText(`${BINGX}/openApi/swap/v2/quote/ticker`);
   if (!res.ok) return { error: `Ticker ${res.error}` };
   let payload: { code?: number; data?: unknown; msg?: string };
@@ -178,7 +178,8 @@ async function liquidUniverse(mode: RankMode): Promise<{ rows: UniverseRow[]; no
     const base = symbol.slice(0, -5);
     if (!/^[A-Z0-9]{2,15}$/.test(base)) return;
     const quoteVol24h = num(rec.quoteVolume) ?? 0;
-    if (quoteVol24h < MIN_QUOTE && !BASES.includes(base as (typeof BASES)[number])) return;
+    const minimumQuote = count >= 60 ? Number.MIN_VALUE : MIN_QUOTE;
+    if (quoteVol24h < minimumQuote && !BASES.includes(base as (typeof BASES)[number])) return;
     draft.push({ base, quoteVol24h, chg1h: 0, vol1h: 0, exchangeRank: index });
   });
   draft.sort((a, b) => b.quoteVol24h - a.quoteVol24h);
@@ -186,7 +187,7 @@ async function liquidUniverse(mode: RankMode): Promise<{ rows: UniverseRow[]; no
   const probe: UniverseRow[] = [];
   const seen = new Set<string>();
   for (const row of draft) {
-    if (probe.length >= LIQUID && !forced.has(row.base)) continue;
+    if ((mode === "chg1h" || mode === "vol1h") && probe.length >= Math.max(LIQUID, count + BASES.length) && !forced.has(row.base)) continue;
     if (seen.has(row.base)) continue;
     seen.add(row.base);
     probe.push(row);
@@ -215,21 +216,21 @@ async function liquidUniverse(mode: RankMode): Promise<{ rows: UniverseRow[]; no
 export async function loadTradeNames(
   count: number,
   mode: RankMode,
+  book: import("./venues.server.ts").BingxBook = "x02",
 ): Promise<{ names: string[]; note: string } | { error: string }> {
-  const universe = await liquidUniverse(mode);
+  const universe = await liquidUniverse(mode, count);
   if ("error" in universe) return universe;
   let rows = universe.rows;
-  try {
-    const { bingxOpenBases } = await import("./venues.server.ts");
-    const open = await bingxOpenBases("x02");
-    if (!("error" in open) && open.bases.size > 0) {
-      const forced = new Set<string>(BASES);
-      rows = rows.filter((row) => forced.has(row.base) || open.bases.has(row.base));
-    }
-  } catch {
-    /* A contract-list miss still leaves the liquid ticker names. */
+  let forced: readonly Base[] = BASES;
+  const { bingxOpenBases } = await import("./venues.server.ts");
+  const open = await bingxOpenBases(book);
+  if ("error" in open) {
+    if (book === "prod") return open;
+  } else {
+    forced = BASES.filter((base) => open.bases.has(base));
+    rows = rows.filter((row) => open.bases.has(row.base));
   }
-  const names = selectBases(rows, mode, count);
+  const names = selectBases(rows, mode, count, forced);
   return { names, note: `${universe.note} · ${names.length} selected` };
 }
 
@@ -314,23 +315,38 @@ export async function loadSwapHistory(req: HistoryRequest = {}): Promise<History
 }
 
 async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: number, cutoff: number, includePack: boolean): Promise<HistoryResult> {
-  const universe = await liquidUniverse(mode);
+  const universe = await liquidUniverse(mode, count);
   if ("error" in universe) return universe;
-  const wanted = selectBases(universe.rows, mode, count);
+  const wide = count >= 60;
+  const ranked = selectBases(universe.rows, mode, wide ? universe.rows.length + BASES.length : count);
   const forced = new Set<string>(BASES);
-  const loaded = await mapPool(wanted, 5, async (base) => ({ base, rows: await klines(base, "30m", 2, 400, cutoff), forced: forced.has(base) }));
   const ok: Book[] = [];
   const failed: string[] = [];
-  for (const row of loaded) {
-    if ("error" in row.rows) failed.push(row.rows.error);
-    else ok.push({ base: row.base, rows: row.rows, forced: row.forced });
+  const span = 30 * 60_000;
+  const minBars = Math.max(800, (forwardDays + 4) * 48);
+  for (let cursor = 0; cursor < ranked.length && ok.length < count;) {
+    const next = ranked.slice(cursor, cursor + count - ok.length);
+    cursor += next.length;
+    const loaded = await mapPool(next, 5, async (base) => ({ base, rows: await klines(base, "30m", 2, 400, cutoff), forced: forced.has(base) }));
+    for (const row of loaded) {
+      if ("error" in row.rows) failed.push(row.rows.error);
+      else {
+        const bars = row.rows;
+        const last = bars.at(-1)?.t;
+        let start = bars.length - 1;
+        while (start > 0 && bars[start]!.t - bars[start - 1]!.t === span) start--;
+        if (wide && (last !== cutoff - span || bars.length - start < minBars)) failed.push(`${row.base} incomplete window`);
+        else ok.push({ ...row, rows: wide ? bars.slice(start) : bars });
+      }
+    }
   }
+  if (wide && ok.length !== count) return { error: `Only ${ok.length} of ${count} symbols had continuous replay history. ${failed.slice(0, 8).join(" · ")}` };
   if (!ok.some((r) => r.base === "BTC") || !ok.some((r) => r.base === "ETH")) {
     return { error: failed.join(" · ") || "Candle history unavailable." };
   }
   const aligned = align(ok, cutoff);
   if ("error" in aligned) return { error: failed.length ? `${aligned.error} ${failed.join(" · ")}` : aligned.error };
-  const rank = `${rankLabel(mode)} · ${aligned.bases.length} of ${wanted.length} symbols · forced ${BASES.join(" ")} stay · extras follow ${rankLabel(mode)}`;
+  const rank = `${rankLabel(mode)} · ${aligned.bases.length} of ${count} symbols · forced ${BASES.join(" ")} stay · extras follow ${rankLabel(mode)}`;
   if (!includePack) return { ...aligned, intervalMin: 30, rank };
   const fineDays = forwardDays + 3;
   const fineBars = fineDays * 1440;

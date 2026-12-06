@@ -55,6 +55,11 @@ export interface Settings {
   longN: number;
   shortN: number;
   lastN: number;
+  evidenceHistory: number;
+  evidenceLast: number;
+  blockPauseBars: number;
+  researchSignals: number;
+  autoPf: number;
   /** Max same-direction positions the axis will add. 1–8. */
   axisCont: number;
   /** Losing closes that arm a one-at-a-time cooldown. 1–8. */
@@ -67,7 +72,7 @@ export interface Settings {
   tp1Frac: number;
   tp2Frac: number;
   arbMinBps: number;
-  /** How many symbols the sim and the live scan walk. Forced majors always stay. 8–48, default 20. */
+  /** How many symbols the sim and the live scan walk. Forced majors always stay. 8–120, default 120. */
   symbolCount: number;
   /** 0 = 1h change, 1 = 24h volume, 2 = 1h volatility, 3 = exchange order. */
   rankMode: number;
@@ -184,6 +189,7 @@ export interface DeskSnapshot {
   lastTickTs: number;
   settings: Settings;
   notes: string[];
+  scan?: { requested: number; active: number; evaluated: number; warmed: number };
   quotes: QuoteRow[];
 }
 
@@ -220,6 +226,15 @@ export interface SimLane {
   axisLongPf: number;
   axisShortPf: number;
   axisLastPf: number;
+  block?: {
+    qualified: boolean;
+    reason: string;
+    historyPf: number | null;
+    recentPf: number | null;
+    validationTrades: number;
+    validationPf: number;
+    forwardSignals: number;
+  };
 }
 
 export interface SimHour {

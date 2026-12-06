@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import type { Base, VenueId } from "./types";
 import type { Level } from "./math";
 
@@ -52,6 +52,7 @@ async function getJson(url: string, timeoutMs = 2500): Promise<{ ok: true; json:
   const t0 = Date.now();
   try {
     const res = await fetch(url, {
+      cache: "no-store",
       signal: AbortSignal.timeout(timeoutMs),
       headers: { accept: "application/json", "user-agent": "CTS-S/1.0" },
     });
@@ -79,7 +80,7 @@ function num(v: unknown): number | null {
 }
 
 export async function bingxTime(): Promise<{ server: number; ms: number } | { error: string; ms: number }> {
-  const r = await getJson(`${BINGX}/openApi/swap/v2/server/time`);
+  const r = await getJson(`${BINGX}/openApi/swap/v2/server/time`, 4200);
   if (!r.ok) return { error: r.error, ms: r.ms };
   const data = (r.json as { data?: { serverTime?: number } }).data;
   const server = num(data?.serverTime);
@@ -129,7 +130,12 @@ export async function bingxBook(base: Base): Promise<{ book: Book; ms: number } 
   return { book: { bids, asks, ts: Date.now() }, ms: r.ms };
 }
 
+let nextTapeAt = 0;
 export async function bingxTrades(base: Base): Promise<{ trades: TradePrint[]; ms: number } | { error: string; ms: number }> {
+  const now = performance.now();
+  const slot = Math.max(now, nextTapeAt);
+  nextTapeAt = slot + 1050;
+  if (slot > now) await new Promise<void>((resolve) => setTimeout(resolve, slot - now));
   const r = await getJson(`${BINGX}/openApi/swap/v2/quote/trades?symbol=${base}-USDT&limit=50`);
   if (!r.ok) return { error: r.error, ms: r.ms };
   const data = (r.json as { data?: unknown }).data;
@@ -306,12 +312,41 @@ function qtyText(qty: number, precision: number): string {
   return qty.toFixed(Math.max(0, Math.min(8, Math.round(precision))));
 }
 
-function signedQuery(fields: Record<string, string>): string {
+function signedQuery(fields: Record<string, string>, timestamp: number): string {
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(fields)) params.set(k, v);
   params.set("recvWindow", "5000");
-  params.set("timestamp", String(Date.now()));
+  params.set("timestamp", String(timestamp));
+  params.sort();
   return params.toString();
+}
+
+let productionClock: { server: number; measured: number } | undefined;
+let productionSync: Promise<number | null> | undefined;
+async function signedTime(book: BingxBook, refresh = false): Promise<number | null> {
+  if (book === "x02") return Date.now();
+  const clock = productionClock;
+  if (!refresh && clock && performance.now() - clock.measured < 30_000) {
+    return Math.round(clock.server + performance.now() - clock.measured);
+  }
+  productionSync ??= (async () => {
+    const start = performance.now();
+    const result = await bingxTime();
+    const received = performance.now();
+    if ("error" in result || result.server < 1e12 || received - start > 4000) return null;
+    productionClock = { server: result.server, measured: (start + received) / 2 };
+    return Math.round(result.server + received - productionClock.measured);
+  })().finally(() => { productionSync = undefined; });
+  return productionSync;
+}
+
+function clockRejected(text: string): boolean {
+  try {
+    const { code, msg } = JSON.parse(text) as { code?: number; msg?: string };
+    return code === 100421 || (code === 109400 && /timestamp/i.test(msg ?? ""));
+  } catch {
+    return false;
+  }
 }
 
 async function bingxSignedGet(
@@ -322,17 +357,25 @@ async function bingxSignedGet(
 ): Promise<{ status: number; text: string } | { error: string }> {
   const hosts = book === "x02" ? [BINGX_VST, BINGX_VST_FALLBACK] : [BINGX];
   let last = "unknown";
-  for (let i = 0; i < hosts.length; i++) {
-    const qs = signedQuery(fields);
-    const signature = signHex(keys.secret, qs);
-    try {
-      const res = await fetch(`${hosts[i]}${path}?${qs}&signature=${signature}`, {
-        headers: { "X-BX-APIKEY": keys.key, accept: "application/json" },
-        signal: AbortSignal.timeout(8000),
-      });
-      return { status: res.status, text: await res.text() };
-    } catch (err) {
-      last = err instanceof Error ? err.message : "fetch failed";
+  for (const host of hosts) {
+    for (let attempt = 0; attempt < (book === "prod" ? 2 : 1); attempt++) {
+      const now = await signedTime(book, attempt > 0);
+      if (now === null) return { error: "BingX server clock unavailable" };
+      const qs = signedQuery(fields, now);
+      const signature = signHex(keys.secret, qs);
+      try {
+        const res = await fetch(`${host}${path}?${qs}&signature=${signature}`, {
+          cache: "no-store",
+          headers: { "X-BX-APIKEY": keys.key, accept: "application/json" },
+          signal: AbortSignal.timeout(8000),
+        });
+        const text = await res.text();
+        if (attempt === 0 && book === "prod" && clockRejected(text)) continue;
+        return { status: res.status, text };
+      } catch (err) {
+        last = err instanceof Error ? err.message : "fetch failed";
+        break;
+      }
     }
   }
   return { error: last };
@@ -344,7 +387,9 @@ async function bingxSignedPost(
   keys: KeyPair,
   fields: Record<string, string>,
 ): Promise<{ status: number; text: string } | { error: string }> {
-  const qs = signedQuery(fields);
+  const now = await signedTime(book);
+  if (now === null) return { error: "BingX server clock unavailable" };
+  const qs = signedQuery(fields, now);
   const signature = signHex(keys.secret, qs);
   try {
     const res = await fetch(`${bingxHost(book)}${path}?${qs}&signature=${signature}`, {
@@ -358,30 +403,24 @@ async function bingxSignedPost(
   }
 }
 
-function equityOfPayload(data: unknown): number | null {
+function perpBalance(data: unknown): { equity: number; availableMargin: number | null } | null {
   if (!data || typeof data !== "object") return null;
   const rec = data as Record<string, unknown>;
-  const bal = rec.balance;
-  if (Array.isArray(bal)) {
-    for (const row of bal) {
-      if (!row || typeof row !== "object") continue;
-      const r = row as Record<string, unknown>;
-      const asset = String(r.asset ?? r.currency ?? "");
-      if (asset && asset !== "USDT" && asset !== "VST") continue;
-      const eq = num(r.equity) ?? num(r.balance);
-      if (eq !== null) return eq;
-    }
-    return null;
+  const balance = Array.isArray(data) ? data : rec.balance;
+  const rows = Array.isArray(balance) ? balance : balance && typeof balance === "object" ? [balance] : [rec];
+  for (const candidate of rows) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const row = candidate as Record<string, unknown>;
+    const asset = String(row.asset ?? row.currency ?? "").toUpperCase();
+    if (asset && asset !== "USDT" && asset !== "VST") continue;
+    const equity = num(row.equity) ?? num(row.balance);
+    if (equity !== null) return { equity, availableMargin: num(row.availableMargin) };
   }
-  if (bal && typeof bal === "object") {
-    const r = bal as Record<string, unknown>;
-    return num(r.equity) ?? num(r.balance);
-  }
-  return num(rec.equity);
+  return null;
 }
 
-export async function readBingxBalance(keys: KeyPair, book: BingxBook = "x02"): Promise<{ equity: number } | { error: string }> {
-  const res = await bingxSignedGet(book, "/openApi/swap/v2/user/balance", keys);
+export async function readBingxBalance(keys: KeyPair, book: BingxBook = "x02"): Promise<{ equity: number; availableMargin: number | null } | { error: string }> {
+  const res = await bingxSignedGet(book, book === "prod" ? "/openApi/swap/v3/user/balance" : "/openApi/swap/v2/user/balance", keys);
   if ("error" in res) return res;
   let json: { code?: number; msg?: string; data?: unknown };
   try {
@@ -390,9 +429,7 @@ export async function readBingxBalance(keys: KeyPair, book: BingxBook = "x02"): 
     return { error: "balance was not JSON" };
   }
   if (res.status >= 400 || json.code !== 0) return { error: json.msg || `HTTP ${res.status}` };
-  const equity = equityOfPayload(json.data);
-  if (equity === null) return { error: "balance unknown" };
-  return { equity };
+  return perpBalance(json.data) ?? { error: "balance unknown" };
 }
 
 export interface BingxPosition {
@@ -401,8 +438,8 @@ export interface BingxPosition {
   qty: number;
 }
 
-export async function bingxPositions(keys: KeyPair, book: BingxBook = "x02"): Promise<{ rows: BingxPosition[] } | { error: string }> {
-  const res = await bingxSignedGet(book, "/openApi/swap/v2/user/positions", keys);
+export async function bingxPositions(keys: KeyPair, book: BingxBook = "x02", base?: Base): Promise<{ rows: BingxPosition[] } | { error: string }> {
+  const res = await bingxSignedGet(book, "/openApi/swap/v2/user/positions", keys, base ? { symbol: `${base}-USDT` } : {});
   if ("error" in res) return res;
   let json: { code?: number; msg?: string; data?: unknown };
   try {
@@ -416,15 +453,33 @@ export async function bingxPositions(keys: KeyPair, book: BingxBook = "x02"): Pr
     ? data
     : data && typeof data === "object" && Array.isArray((data as { positions?: unknown }).positions)
       ? (data as { positions: unknown[] }).positions
-      : [];
+      : null;
+  if (!list) return { error: "positions payload unknown" };
   const rows: BingxPosition[] = [];
   for (const row of list) {
     if (!row || typeof row !== "object") continue;
     const rec = row as Record<string, unknown>;
-    const qty = Math.abs(num(rec.positionAmt) ?? num(rec.availableAmt) ?? num(rec.positionQty) ?? num(rec.volume) ?? 0);
-    rows.push({ symbol: String(rec.symbol ?? ""), side: String(rec.positionSide ?? rec.side ?? ""), qty });
+    const amount = num(rec.positionAmt) ?? num(rec.positionQty) ?? num(rec.availableAmt) ?? num(rec.volume);
+    if (amount === null || typeof rec.symbol !== "string") return { error: "position quantity or symbol unknown" };
+    const qty = Math.abs(amount);
+    const rawSide = String(rec.positionSide ?? rec.side ?? "").toUpperCase();
+    const side = rawSide === "BOTH" ? (amount < 0 ? "SHORT" : "LONG") : rawSide;
+    rows.push({ symbol: rec.symbol, side, qty });
   }
   return { rows };
+}
+
+export async function bingxOpenOrders(keys: KeyPair, book: BingxBook, base?: Base): Promise<{ count: number } | { error: string }> {
+  const res = await bingxSignedGet(book, "/openApi/swap/v2/trade/openOrders", keys, base ? { symbol: `${base}-USDT` } : {});
+  if ("error" in res) return res;
+  try {
+    const json = JSON.parse(res.text) as { code?: number; msg?: string; data?: { orders?: unknown[] } };
+    if (res.status >= 400 || json.code !== 0) return { error: json.msg || `HTTP ${res.status}` };
+    if (!Array.isArray(json.data?.orders)) return { error: "open-orders payload unknown" };
+    return { count: json.data.orders.length };
+  } catch {
+    return { error: "open-orders response was not JSON" };
+  }
 }
 
 const specCache = new Map<BingxBook, { at: number; bySymbol: Map<string, ContractSpec> }>();
@@ -529,11 +584,13 @@ export async function bingxMarketOrder(opts: {
   if ("error" in spec) return spec;
   const qty = floorToContract(opts.qty, spec);
   if (!(qty > 0) || qty + 1e-12 < spec.minQty) return { error: `${opts.base} qty below min ${spec.minQty}` };
-  if (opts.mark && opts.mark > 0 && qty * opts.mark + 1e-8 < spec.minUsdt) {
+  if (!opts.reduceOnly && opts.mark && opts.mark > 0 && qty * opts.mark + 1e-8 < spec.minUsdt) {
     return { error: `${opts.base} notional ${(qty * opts.mark).toFixed(2)} below min ${spec.minUsdt} USDT` };
   }
   const positionSide = hedgeLeg(opts.side, opts.reduceOnly, hedge);
+  const clientOrderId = `cts-s-${randomUUID().replace(/-/g, "")}`;
   const fields: Record<string, string> = {
+    clientOrderId,
     positionSide,
     quantity: qtyText(qty, spec.quantityPrecision),
     side: opts.side,
@@ -542,7 +599,7 @@ export async function bingxMarketOrder(opts: {
   };
   if (opts.reduceOnly && !hedge) fields.reduceOnly = "true";
   const res = await bingxSignedPost(book, "/openApi/swap/v2/trade/order", opts.keys, fields);
-  if ("error" in res) return { error: res.error, uncertain: true };
+  if ("error" in res) return { error: `${clientOrderId}: ${res.error}`, uncertain: true };
   const orderId = orderIdFromText(res.text);
   let json: { code?: number; msg?: string; data?: { order?: BingxOrderView } };
   try {
@@ -564,7 +621,7 @@ export async function bingxMarketOrder(opts: {
       if (confirmed) return { orderId, ...confirmed };
     }
   }
-  return { error: `order ${orderId} requires exchange reconciliation`, uncertain: true };
+  return { error: `order ${orderId} (${clientOrderId}) requires exchange reconciliation`, uncertain: true };
 }
 
 export async function bingxOrder(

@@ -231,7 +231,12 @@ export function DeskApp() {
             </section>
 
             <section className="overflow-x-auto rounded-lg border border-line">
-              <table className="w-full min-w-[36rem] text-left text-xs">
+              {snap.scan ? (
+              <p className="mb-2 text-xs text-muted">
+                {snap.scan.requested} requested · {snap.scan.active} active · {snap.scan.evaluated} evaluated · {snap.scan.warmed} minute histories ready
+              </p>
+            ) : null}
+            <table className="w-full min-w-[36rem] text-left text-xs">
                 <thead className="bg-panel-2 text-muted">
                   <tr>
                     <th className="px-3 py-2 font-medium">Coin</th>
@@ -514,7 +519,7 @@ function RiskPanel({ snap, onSave }: { snap: DeskSnapshot; onSave: (values: Sett
       </button>
       <p className="text-xs leading-relaxed text-muted">
         Sliders stop at the new ceilings. Forced symbols BTC ETH SOL DOGE XRP SUI AVAX LINK always stay. Extras fill up to the symbol count,
-        default 20, max 48, ordered by 1h price distance. BingX book 0 is the real account. Book 1, the default, is the x02 simulated account. Trail 0 is off, 1 fixed, 2 dynamic, 3 both. The sim uses the windows, the symbol count, and the order. The live scan uses the same symbol count. Bybit quotes stay on the eight majors.
+        default 120, ranked by 24-hour volume. BingX book 0 is the real account. Book 1, the default, is the x02 simulated account. Trail 0 is off, 1 fixed, 2 dynamic, 3 both. The sim uses the windows, the symbol count, and the order. The live scan uses the same symbol count. Bybit quotes stay on the eight majors.
       </p>
     </form>
   );
@@ -636,7 +641,7 @@ function showPf(n: number | null | undefined): string {
   return n.toFixed(2);
 }
 
-const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "longN", "shortN", "lastN", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
+const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "researchSignals", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
 
 function SimPanel({
   sim,
@@ -655,7 +660,7 @@ function SimPanel({
     <section className="flex flex-col gap-3">
       <div className="rounded-lg border border-line bg-panel p-3 text-sm leading-relaxed">
         <p>
-          BingX 30-minute candles, plus a few days of 1-minute history scored every minute on 1 and 5 minutes. 15-minute and 30-minute books use three times that pre-history and stop at the same forward clock. Neutral profit factor is 1.00. A lane needs the recent half above 1.35 and the gated slice above 1.25. Among those, a busier book outranks a hotter one with only a few closes. Axis volume, default 0.42, keeps at least 68% of the sleeve. RSI momentum, parabolic SAR, trend efficiency, breakout continuation, breakout retest and MACD come from the other CTS books. A faster bar enters only when the closed higher timeframe agrees. The lane is chosen on pre-history, never on the forward window. The live desk scans the same symbol count, up to 48. Signed orders default to the x02 simulated book.
+          The replay evaluates 30-minute BingX candles with a separate older and recent evidence block for each lane. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
         </p>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           {specs.map((spec) => (

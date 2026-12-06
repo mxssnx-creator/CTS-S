@@ -1,4 +1,5 @@
-import { evidenceAt, evidencePrefix, type EvidenceRule } from "./evidence.ts";
+import { NEW_SIGNALS, researchDirection, type Experiment } from "./research-indications.ts";
+import { evidenceAt, evidencePrefix, REPLAY_EVIDENCE, type EvidenceRule } from "./evidence.ts";
 import type { SimFill, SimGate, SimHour, SimLane, SimReport, SimStage, SimStats, Side } from "./types.ts";
 import {
   AXIS_VOLUME,
@@ -33,6 +34,7 @@ interface ReplayRisk {
   distanceScale?: number;
   /** Explicit quorum candidates for a controlled replay. */
   posNeeds?: number[];
+  blockPauseBars?: number;
 }
 
 export interface SimInput extends ReplayRisk {
@@ -70,7 +72,7 @@ export interface SimInput extends ReplayRisk {
   researchSignals?: boolean;
 }
 
-type TypeId = "mom" | "rev" | "brk" | "pull" | "xsec" | "arb" | "sqz" | "rel" | "stretch" | "rsi" | "sar" | "eff" | "retest" | "macd" | "reclaim" | "rsifade";
+type TypeId = Experiment | "mom" | "rev" | "brk" | "pull" | "xsec" | "arb" | "sqz" | "rel" | "stretch" | "rsi" | "sar" | "eff" | "retest" | "macd" | "reclaim" | "rsifade";
 type SideMode = "both" | "long" | "short";
 
 interface Config {
@@ -489,9 +491,9 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
     }
   }
   if (research && !packOnly) {
-    for (const type of ["reclaim", "rsifade"] as const) {
+    for (const type of ["reclaim", "rsifade", ...NEW_SIGNALS] as const) {
       for (const lookback of LOOKBACKS) {
-        for (const side of SIDES) {
+        for (const side of ["long", "short"] as const) {
           for (const profile of PROFILES) {
             for (const trail of trails) push({ type, lookback, side, ...profile, ...trail });
           }
@@ -563,7 +565,9 @@ function signalAt(m: Market, cfg: Config, i: number): Sig | null {
     const down = ef < es;
     const range = Math.abs(ef - es) / px < 0.6 * atrPct;
     let side: Side | null = null;
-    if (cfg.type === "mom") {
+    if ((NEW_SIGNALS as readonly string[]).includes(cfg.type)) {
+      side = researchDirection(cfg.type as Experiment, lb, m.close[b]!, m.high[b]!, m.low[b]!, i, atr, ef, es);
+    } else if (cfg.type === "mom") {
       const th = Math.max(0.0012, 0.85 * atrPct * Math.sqrt(lb / 8));
       if (!finite(rh) || Math.sign(r) !== Math.sign(rh) || rh === 0) return null;
       if (r > th && btcRet > -0.012 && up) side = "long";
@@ -797,6 +801,7 @@ function simulateLane(
     baseDist: number;
   } | null = null;
   const last = m.t.length - 1;
+  const pause = { long: 0, short: 0 };
   const signalKey = [cfg.type, cfg.lookback, cfg.side, cfg.param, cfg.pack].join(":");
   let signals = m.signals.get(signalKey);
   if (!signals) {
@@ -818,6 +823,7 @@ function simulateLane(
       stopRate: pos.baseDist / pos.entry,
       targetRate: Math.abs(pos.tp - pos.entry) / pos.entry,
     });
+    if (net < 0) pause[pos.side] = i + (risk.blockPauseBars ?? 0) + 1;
     pos = null;
   };
   for (let i = WARMUP; i <= last; i++) {
@@ -845,7 +851,7 @@ function simulateLane(
       sig = signalAt(m, cfg, i);
       signals[i] = sig;
     }
-    if (!sig) continue;
+    if (!sig || i < pause[sig.side]) continue;
     if (allow && !allow(i, sig.base, sig.side)) continue;
     const atr = m.atr[sig.base]?.[i - 1];
     const entry = m.open[sig.base]?.[i];
@@ -1615,6 +1621,7 @@ function indexAt(times: number[], ts: number): number {
 
 function* scanSim(input: SimInput): Generator<void, SimReport> {
   const intervalMin = input.intervalMin;
+  if (intervalMin === 60) throw new Error("60-minute execution is disabled.");
   const reference = input.series[0];
   const span = intervalMin * 60_000;
   if (!(intervalMin > 0) || !reference?.length || input.bases.length !== input.series.length ||
@@ -1668,18 +1675,17 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   let passed = 0;
   const laneBest = new Map<number, GatePick>();
   const evidenceRule = input.entryPolicy === "evidence" ?
-    input.evidence ?? { history: 16, last: 8, minPf: 1.25, lastPf: 1.15 } : null;
+    input.evidence ?? REPLAY_EVIDENCE : null;
+  const block = new Map<number, NonNullable<SimLane["block"]>>();
   const eligible: number[] = [];
   lanes.forEach((lane, idx) => {
-    if (countClosedBefore(lane.exitBars, preEnd) >= 8) eligible.push(idx);
+    if (evidenceRule || countClosedBefore(lane.exitBars, preEnd) >= 8) eligible.push(idx);
   });
   for (const li of eligible) {
     const lane = lanes[li]!;
     const raw = rawOf(lane, fitEnd, preEnd, equity0, minPf0);
-    if (raw.fail) {
-      reject[raw.fail] += 1;
-      continue;
-    }
+    if (raw.fail) reject[raw.fail] += 1;
+    if (raw.fail && !evidenceRule) continue;
     if (evidenceRule) {
       const prefix = evidencePrefix(lane.trades.map((trade) => trade.net));
       let tradeIndex = 0;
@@ -1692,8 +1698,19 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
       const heldRows = evidenceRows.filter((trade) => trade.exitBar < preEnd);
       const val = statsOf(heldRows, equity0);
       const held = Math.min(raw.recentPf, raw.valPf, raw.fitPf, val.pf);
-      if (val.trades >= 4 && val.net > 0 && val.winHours / val.hours >= 0.5 &&
-          clearsNeutral(held, Math.max(minPf0, 1.25))) {
+      const qualified = !raw.fail && val.trades >= 4 && val.net > 0 && val.winHours / val.hours >= 0.5 &&
+        clearsNeutral(held, Math.max(minPf0, 1.25));
+      const boundary = evidenceAt(prefix, countClosedBefore(lane.exitBars, preEnd), evidenceRule);
+      block.set(li, {
+        qualified,
+        reason: raw.fail ?? (qualified ? "qualified" : "gated-validation"),
+        historyPf: boundary.historyPf,
+        recentPf: boundary.recentPf,
+        validationTrades: val.trades,
+        validationPf: val.pf,
+        forwardSignals: evidenceRows.filter((trade) => trade.entryBar >= preEnd).length,
+      });
+      if (qualified) {
         const score = pfOrderScore(Math.min(held, 1.8), val.trades, ratio) -
           Math.log1p(val.maxDd / val.net);
         laneBest.set(li, {
@@ -1918,7 +1935,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
 
   const picks = new Map<string, number>();
   for (const s of stages) if (s.lane !== "FLAT") picks.set(s.lane, (picks.get(s.lane) ?? 0) + 1);
-  const laneRows: SimLane[] = lanes.map((lane) => {
+  const laneRows: SimLane[] = lanes.map((lane, index) => {
     const pre = sliceRows(lane, WARMUP, preEnd);
     const fwd = lane.trades.filter((t) => t.entryBar >= preEnd);
     const ps = statsOf(pre, equity0);
@@ -1940,6 +1957,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
       axisLongPf: axis.longPf === null ? Number.NaN : roundPf(axis.longPf),
       axisShortPf: axis.shortPf === null ? Number.NaN : roundPf(axis.shortPf),
       axisLastPf: axis.lastPf === null ? Number.NaN : roundPf(axis.lastPf),
+      ...(evidenceRule ? { block: block.get(index) } : {}),
     };
   });
   laneRows.sort((a, b) => b.stages - a.stages || (Number.isFinite(b.prePf) ? b.prePf : -1) - (Number.isFinite(a.prePf) ? a.prePf : -1) || b.preNet - a.preNet);
@@ -1982,7 +2000,9 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const notes = [
     `Candles are ${intervalMin}m ${m.bases.join(" ")}. Pre-history ${daysBetween(preFromTs, preToTs)}d through ${new Date(preToTs).toISOString().slice(0, 16)}Z. Forward starts ${new Date(fwdFromTs).toISOString().slice(0, 16)}Z.`,
     `Each of ${all.length} configs is its own lane and was walked end to end (${eligible.length} had enough closes for the window grid). Added from CTS-A-O, CTS-C and CTS-X: RSI momentum (5 and 8, 35/65 continuation), parabolic SAR 0.02/0.10 and 0.04/0.10 plus the flip-only variants, trend efficiency 10 at 0.30, breakout continuation 20, breakout retest, and MACD 12/26/9. The 1, 5, 15 and 30 minute books use a few days of 1-minute pre-history. A faster bar enters only when the closed higher timeframe agrees. A name whose ATR is triple the basket is skipped.`,
-    `Windows are disjoint: long, then short, then last. Neutral profit factor is ${NEUTRAL_PF.toFixed(2)} (wins equal losses). A block at 1.00 is not a pass. The last block may sit under the full minimum, but not under ${lastFloor(minPf0).toFixed(2)}. The recent half of validation has to clear ${Math.max(minPf0, 1.35).toFixed(2)}, and the gated slice has to clear ${Math.max(minPf0, 1.25).toFixed(2)}. Among lanes that already clear that bar, more orders rank above a hotter book with only a few closes. A print hotter than 2.2 loses rank. Forward entries still have to pass the same blocks. Chosen L${gate?.longN ?? longN} / S${gate?.shortN ?? shortN} / N${gate?.lastN ?? lastN} / pos ${gate?.posNeed ?? posNeed0}.`,
+    evidenceRule
+      ? `Block checks independent older and recent samples per lane, with no qualifying-lane fallback. Axis allocates the qualified sleeves. Replay loss pause is ${input.blockPauseBars ?? 0} completed bars for the losing direction only.`
+      : `Windows are disjoint: long, then short, then last. Neutral profit factor is ${NEUTRAL_PF.toFixed(2)} (wins equal losses). A block at 1.00 is not a pass. The last block may sit under the full minimum, but not under ${lastFloor(minPf0).toFixed(2)}. The recent half of validation has to clear ${Math.max(minPf0, 1.35).toFixed(2)}, and the gated slice has to clear ${Math.max(minPf0, 1.25).toFixed(2)}. Among lanes that already clear that bar, more orders rank above a hotter book with only a few closes. A print hotter than 2.2 loses rank. Forward entries still have to pass the same blocks. Chosen L${gate?.longN ?? longN} / S${gate?.shortN ?? shortN} / N${gate?.lastN ?? lastN} / pos ${gate?.posNeed ?? posNeed0}.`,
     `Profit factor and order count share one score. The PF:orders ratio is ${ratio} (1–10, default 4). The score uses the worse of validation, the recent half, and the gated slice, and it caps the factor at 1.8 so a blow-off cannot outrank a busy book that is already well above 1. Axis volume is ${axisVol.toFixed(2)} and keeps at least 68% of a two-sleeve book. Signal families stay smaller.`,
     mtfNote,
     `Round-trip cost is ${(costRate * 100).toFixed(3)}% with slippage at ${(slipOfFees * 100).toFixed(0)}% of those fees. Stop and target must clear ${minDistMult}× that cost. Stops above ${((input.maxStopRate ?? 0.05) * 100).toFixed(2)}% of entry are skipped. Trailing updates apply to the next candle. If a bar hits both, the stop is the fill. The indication pack may lift a stop to that floor so a 1-minute bar is still allowed to trade.`,

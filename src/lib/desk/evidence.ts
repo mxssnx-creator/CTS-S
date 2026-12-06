@@ -5,9 +5,13 @@ export interface EvidenceRule {
   last: number;
   minPf: number;
   lastPf: number;
+  autoPf?: boolean;
 }
 
-export const LIVE_EVIDENCE: EvidenceRule = { history: 16, last: 8, minPf: 1.35, lastPf: 1.25 };
+export const EVIDENCE_WINDOWS = { history: 16, last: 12 } as const;
+export const MAX_EVIDENCE_WINDOW = 60;
+export const REPLAY_EVIDENCE: EvidenceRule = { ...EVIDENCE_WINDOWS, minPf: 1.25, lastPf: 1.15 };
+export const LIVE_EVIDENCE: EvidenceRule = { ...EVIDENCE_WINDOWS, minPf: 1.35, lastPf: 1.25 };
 
 export interface EvidencePrefix {
   win: number[];
@@ -37,13 +41,16 @@ export function evidenceAt(prefix: EvidencePrefix, count: number, rule: Evidence
     prefix.losses[recent]! - prefix.losses[start]! >= 2 &&
     prefix.wins[count]! - prefix.wins[recent]! >= 2 &&
     prefix.losses[count]! - prefix.losses[recent]! >= 1;
-  return { ok: mixed && clearsNeutral(historyPf, rule.minPf) && clearsNeutral(recentPf, rule.lastPf), historyPf, recentPf };
+  const olderFloor = rule.minPf + (rule.autoPf ? 0.1 * Math.sqrt(12 / rule.history) : 0);
+  const recentFloor = rule.lastPf + (rule.autoPf ? 0.1 * Math.sqrt(12 / rule.last) : 0);
+  return { ok: mixed && clearsNeutral(historyPf, olderFloor) && clearsNeutral(recentPf, recentFloor),
+    historyPf, recentPf, olderFloor, recentFloor };
 }
 
-export function liveEvidence(nets: number[], minPf: number) {
+export function liveEvidence(nets: number[], minPf: number, windows: Pick<EvidenceRule, "history" | "last" | "autoPf"> = LIVE_EVIDENCE) {
   if (!nets.every(Number.isFinite)) return false;
   return evidenceAt(evidencePrefix(nets), nets.length, {
-    ...LIVE_EVIDENCE,
+    ...windows,
     minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
     lastPf: Math.max(LIVE_EVIDENCE.lastPf, minPf),
   }).ok;
