@@ -81,6 +81,8 @@ interface Pos {
   margin: number;
   leverage: number;
   tier: number;
+  tierTargetQty?: number;
+  tierFilledQty?: number;
   openedTs: number;
   fundingAtEntry: number;
   fees: number;
@@ -331,7 +333,7 @@ function eligibleEvidence(d: Desk, key: string, now: number) {
   const recent = rows.filter(({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now);
   return liveEvidence(recent.map(({ net }) => net), d.settings.minPf, {
     history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
-  });
+  }, d.settings.execShortN);
 }
 
 function accrueEvidence(d: Desk, p: Pos, qty: number, price: number | null, final: boolean) {
@@ -1194,8 +1196,17 @@ async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine
 
 async function takeTier(d: Desk, p: Pos, mark: number) {
   const frac = p.tier === 0 ? d.settings.tp1Frac : p.tier === 1 ? d.settings.tp2Frac : 1;
-  const cut0 = roundQty(mark, Math.min(p.qty, p.originalQty * frac));
-  if (!(cut0 > 0) || cut0 >= p.qty) {
+  const bookId = p.signedBook;
+  const contract = d.mode === "LIVE" && p.venue === "bingx" && bookId ? await bingxContract(p.base, bookId) : null;
+  if (contract && "error" in contract) {
+    log(d, `ERROR partial ${p.base} ${contract.error}`, "down");
+    return;
+  }
+  const size = (n: number) => contract ? floorToContract(n, contract) : roundQty(mark, n);
+  p.tierTargetQty ??= size(Math.min(p.qty, p.originalQty * frac));
+  const cut0 = size(Math.min(p.qty, Number((p.tierTargetQty - (p.tierFilledQty ?? 0)).toFixed(12))));
+  if (!(cut0 > 0) || cut0 >= p.qty ||
+      (contract && (cut0 + 1e-12 < contract.minQty || p.qty - cut0 + 1e-12 < contract.minQty))) {
     await flatten(d, p, mark, `tier ${p.tier + 1}`, "up");
     return;
   }
@@ -1227,9 +1238,15 @@ async function takeTier(d: Desk, p: Pos, mark: number) {
   const prevQty = p.qty;
   p.qty = Number((p.qty - cut).toFixed(12));
   if (prevQty > 0) p.margin = p.margin * (p.qty / prevQty);
-  p.tier += 1;
-  if (p.tier === 1) p.stop = p.entry;
-  log(d, `CASHOUT ${p.base} tier ${p.tier} sold ${cut} · ${net >= 0 ? "+" : ""}${net.toFixed(2)} · stop ${p.stop}`, "up");
+  const tierNumber = p.tier + 1;
+  p.tierFilledQty = (p.tierFilledQty ?? 0) + cut;
+  if (p.tierFilledQty + 1e-12 >= p.tierTargetQty) {
+    p.tier = tierNumber;
+    p.tierTargetQty = undefined;
+    p.tierFilledQty = undefined;
+    if (p.tier === 1) p.stop = p.entry;
+  }
+  log(d, `CASHOUT ${p.base} tier ${tierNumber} sold ${cut} · ${net >= 0 ? "+" : ""}${net.toFixed(2)} · stop ${p.stop}`, "up");
   agent(d, "CASHOUT", `${p.base} tier ${p.tier} banked`, "run");
 }
 
@@ -1240,7 +1257,8 @@ async function sendReduce(d: Desk, p: Pos, qty: number): Promise<Reduction | { e
     if (book === "prod") {
       if (p.signedBook !== book) return { error: "position ownership is unknown" };
       const positions = await bingxPositions(d.keys.bingx, book, p.base);
-      const unsettled = "error" in positions ? [] : positions.rows.filter((row) => row.qty > 0);
+      if ("error" in positions) return { error: `position check unavailable: ${positions.error}` };
+      const unsettled = positions.rows.filter((row) => row.qty > 0);
       if (unsettled.length !== 1 || unsettled[0]!.symbol !== `${p.base}-USDT` ||
           unsettled[0]!.side !== p.side.toUpperCase() || Math.abs(unsettled[0]!.qty - p.qty) > 1e-10) {
         p.reconcilePending = true;
@@ -1272,18 +1290,6 @@ async function sendReduce(d: Desk, p: Pos, qty: number): Promise<Reduction | { e
       return r;
     }
     return { qty: r.qty, avgPrice: r.avgPrice };
-  }
-  if (p.venue === "bybit" && d.keys.bybit) {
-    const body = JSON.stringify({
-      category: "linear",
-      symbol: `${p.base}USDT`,
-      side: p.side === "long" ? "Sell" : "Buy",
-      orderType: "Market",
-      qty: String(qty),
-      reduceOnly: true,
-    });
-    const r = await bybitSigned({ keys: d.keys.bybit, method: "POST", path: "/v5/order/create", body });
-    return "error" in r ? r : { qty, avgPrice: null };
   }
   return { error: "live key missing" };
 }
@@ -1700,30 +1706,18 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
       return { ok: true, say: "Report is from the in-memory book only.", report: report(snapshot()), snapshot: snapshot() };
     }
     if (kind === "sim") {
+      const next = { ...d.settings };
       if (action.values && typeof action.values === "object") {
-        const next = { ...d.settings };
         for (const [k, v] of Object.entries(action.values as Record<string, unknown>)) {
-          if (k in next && typeof v === "number" && Number.isFinite(v)) {
+          if (Object.hasOwn(next, k) && typeof v === "number" && Number.isFinite(v)) {
             (next as unknown as Record<string, number>)[k] = v;
           }
         }
-        const clamped = clampSettings(next);
-        if (d.mode === "LIVE" && clamped.bingxEnv !== d.settings.bingxEnv) {
-          return { ok: false, say: "The BingX book is locked during signed execution.", snapshot: snapshot() };
-        }
-        if (d.mode === "PAPER" && d.trades === 0 && d.positions.length === 0 && clamped.paperEquity !== d.settings.paperEquity) {
-          d.cash = clamped.paperEquity;
-          d.dayStart = clamped.paperEquity;
-          d.equityCurve = [{ t: Date.now(), e: clamped.paperEquity }];
-        } else if (clamped.paperEquity !== d.settings.paperEquity) {
-          clamped.paperEquity = d.settings.paperEquity;
-        }
-        d.settings = clamped;
       }
+      const s = clampSettings(next);
       const { loadSwapHistory } = await import("./history.server");
       const { runSimAsync } = await import("./sim");
       const { rankModeOf, rankLabel } = await import("./universe");
-      const s = d.settings;
       const mode = rankModeOf(s.rankMode);
       const hist = await loadSwapHistory({ symbolCount: s.symbolCount, rankMode: mode, forwardDays: s.forwardDays, preHistoryDays: s.preHistoryDays, includePack: false });
       if ("error" in hist) return { ok: false, say: hist.error, snapshot: snapshot() };
@@ -1732,6 +1726,7 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
         entryPolicy: "evidence",
         evidence: { ...REPLAY_EVIDENCE, history: s.evidenceHistory, last: s.evidenceLast, autoPf: s.autoPf === 1 },
         blockPauseBars: s.blockPauseBars,
+        execShortN: s.execShortN,
         researchSignals: s.researchSignals === 1,
         taker: Math.max(s.bingxTaker, s.bybitTaker),
         slipOfFees: s.slipOfFees,

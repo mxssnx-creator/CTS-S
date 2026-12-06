@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { evidenceAt, evidencePrefix, liveEvidence, LIVE_EVIDENCE } from "./evidence.ts";
+import { evidenceAt, evidencePrefix, liveEvidence, positiveExecAt, LIVE_EVIDENCE } from "./evidence.ts";
 
 const old = Array.from({ length: 8 }, () => [2, -1]).flat();
 const recent = Array.from({ length: 6 }, () => [2, -1]).flat();
@@ -35,4 +35,16 @@ test("Auto PF raises a sparse window floor and never relaxes the configured mini
   assert.equal(ordinary.recentFloor, LIVE_EVIDENCE.lastPf);
   assert.ok(adjusted.recentFloor > ordinary.recentFloor);
   assert.ok(adjusted.olderFloor > ordinary.olderFloor);
+});
+
+
+test("positive Exec Short tests only the requested completed window and isolates insufficient evidence", () => {
+  const wins = Array.from({ length: 5 }, () => [2, -1]).flat();
+  const nets = [...Array(10).fill(-3), ...wins];
+  const prefix = evidencePrefix([...nets, -100, -100]);
+  assert.equal(positiveExecAt(prefix, 20, 10, 1.15, false).ok, true);
+  assert.equal(positiveExecAt(prefix, 20, 20, 1.15, false).reason, "min-pf");
+  assert.equal(positiveExecAt(prefix, 20, 25, 1.15, false).reason, "insufficient");
+  assert.equal(positiveExecAt(prefix, 20, 0, 1.15, false).reason, "bypass");
+  assert.equal(positiveExecAt(evidencePrefix(nets), 20, 10, 1.15, false).pf, 2);
 });

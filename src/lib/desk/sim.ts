@@ -1,6 +1,6 @@
 import { NEW_SIGNALS, researchDirection, type Experiment } from "./research-indications.ts";
-import { evidenceAt, evidencePrefix, REPLAY_EVIDENCE, type EvidenceRule } from "./evidence.ts";
-import type { SimFill, SimGate, SimHour, SimLane, SimReport, SimStage, SimStats, Side } from "./types.ts";
+import { evidenceAt, evidencePrefix, EXEC_SHORT_WINDOWS, positiveExecAt, REPLAY_EVIDENCE, type EvidenceRule } from "./evidence.ts";
+import type { ExecReplay, SimFill, SimGate, SimHour, SimLane, SimReport, SimStage, SimStats, Side } from "./types.ts";
 import {
   AXIS_VOLUME,
   DYN_RATIOS,
@@ -70,6 +70,7 @@ export interface SimInput extends ReplayRisk {
   /** Compare the sequential gate with a lane qualified on chronological fit and validation. */
   entryPolicy?: "windows" | "validated" | "evidence";
   evidence?: EvidenceRule;
+  execShortN?: number;
   researchSignals?: boolean;
 }
 
@@ -984,6 +985,9 @@ interface GatePick {
   recentPf: number;
   validated?: boolean;
   evidenceRows?: ClosedTrade[];
+  preExecRows?: ClosedTrade[];
+  execInsufficient?: number;
+  execBelowPf?: number;
   fit: ClosedTrade[];
   val: ClosedTrade[];
 }
@@ -1687,8 +1691,12 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     minPf: Math.max(minPf0, configuredEvidence.minPf),
     lastPf: Math.max(minPf0, configuredEvidence.lastPf),
   } : null;
+  const execShortN = input.execShortN ?? 0;
+  if (!EXEC_SHORT_WINDOWS.includes(execShortN) || (execShortN && !evidenceRule)) {
+    throw new Error("Exec short requires evidence mode and a window of 0, 10, 15, 20 or 25.");
+  }
   const coordinationFloor = (floor: number, n: number) =>
-    effectiveMinPf(Math.max(minPf0, floor), n, evidenceRule?.autoPf ?? false);
+    effectiveMinPf(Math.max(minPf0, floor), n, evidenceRule?.autoPf ?? false, evidenceRule?.autoMargin);
   const lanes: LaneBook[] = [];
   const paused = new Map<number, Generator<LaneBook, LaneBook>>();
   for (const [index, cfg] of all.entries()) {
@@ -1797,11 +1805,31 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
       if (candidate) {
         lanes[index] = end;
         const prefix = evidencePrefix(end.trades.map((trade) => trade.net));
-        candidate.evidenceRows = end.trades.slice(old.trades.length).filter((trade, offset) => {
-          const closed = old.trades.length + offset;
-          return trade.entryBar >= preEnd && evidenceAt(prefix, closed, evidenceRule).ok &&
-            (end.posCounts[closed] ?? 0) >= posNeed0;
-        });
+        const eligible = (closed: number) => evidenceAt(prefix, closed, evidenceRule).ok &&
+          (end.posCounts[closed] ?? 0) >= posNeed0;
+        candidate.preExecRows = end.trades.slice(old.trades.length).filter((trade, offset) =>
+          trade.entryBar >= preEnd && eligible(old.trades.length + offset));
+        candidate.evidenceRows = candidate.preExecRows;
+        if (execShortN) {
+          const history = end.trades.filter((_, closed) => eligible(closed));
+          const passed: ClosedTrade[] = [];
+          candidate.execInsufficient = 0;
+          candidate.execBelowPf = 0;
+          for (const side of ["long", "short"] as const) {
+            const rows = history.filter(trade => trade.side === side);
+            const sample = evidencePrefix(rows.map(trade => trade.net));
+            // Lane trades are non-overlapping. Every earlier row closed before this entry.
+            for (const [closed, row] of rows.entries()) {
+              if (row.entryBar < preEnd) continue;
+              const check = positiveExecAt(sample, closed, execShortN, evidenceRule.lastPf,
+                evidenceRule.autoPf ?? false, evidenceRule.autoMargin);
+              if (check.ok) passed.push(row);
+              else if (check.reason === "insufficient") candidate.execInsufficient++;
+              else candidate.execBelowPf++;
+            }
+          }
+          candidate.evidenceRows = passed;
+        }
         const status = block.get(index)!;
         status.forwardSignals = candidate.evidenceRows.length;
         status.forwardEvaluated = true;
@@ -1824,13 +1852,15 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const portfolio: GatePick[] = [];
   if (ranked[0] && clearsNeutral(ranked[0].loPf, coordinationFloor(1.3, ranked[0].val.length))) {
     portfolio.push(ranked[0]);
-    const second = ranked[1];
-    if (second && second.loPf >= ranked[0].loPf * 0.9 && clearsNeutral(second.loPf, coordinationFloor(1.25, second.val.length))) {
-      const leadCfg = lanes[ranked[0].lane]!.cfg;
-      const nextCfg = lanes[second.lane]!.cfg;
-      const stacked = leadCfg.side !== "both" && leadCfg.side === nextCfg.side;
-      if (!stacked) portfolio.push(second);
-    }
+    const lead = ranked[0];
+    const leadConfig = lanes[lead.lane]!.cfg;
+    const second = ranked.slice(1).find((candidate) => {
+      const config = lanes[candidate.lane]!.cfg;
+      const stacked = leadConfig.side !== "both" && leadConfig.side === config.side;
+      return !stacked && candidate.loPf >= lead.loPf * 0.9 &&
+        clearsNeutral(candidate.loPf, coordinationFloor(1.25, candidate.val.length));
+    });
+    if (second) portfolio.push(second);
   }
   const best = portfolio[0] ?? null;
 
@@ -1841,6 +1871,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   let mode: "baseline" | "coordinated" = "baseline";
   let label = BASELINE_ID;
   let fitNote = "";
+  let overlap = 0;
 
   if (best && portfolio.length) {
     const scales = sleeveScales(
@@ -1866,6 +1897,22 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
           ...stageMarks(lane, preEnd, nBars, m.t, cand.longN, cand.shortN, cand.lastN, cand.minPf, cand.posNeed, step),
         );
       }
+    }
+    if (evidenceRule) {
+      // A one-way venue can carry only one owned position per symbol.
+      // Resolve simultaneous signals in sleeve priority, then settle by exit.
+      fwd.sort((a, b) => a.entryBar - b.entryBar);
+      const busyUntil = new Map<number, number>();
+      let write = 0;
+      for (const trade of fwd) {
+        if ((busyUntil.get(trade.base) ?? -1) >= trade.entryBar) {
+          overlap++;
+          continue;
+        }
+        busyUntil.set(trade.base, trade.exitBar);
+        fwd[write++] = trade;
+      }
+      fwd.length = write;
     }
     fwd.sort((a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar);
     fwdStages.sort((a, b) => a.ts - b.ts || a.lane.localeCompare(b.lane));
@@ -2031,6 +2078,19 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const preToTs = m.t[preEnd - 1]!;
   const fwdFromTs = m.t[preEnd]!;
   const bookStats = statsOf(bookTrades, equity0);
+  const byExit = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
+  const incoming = [...laneBest.values()].flatMap(cand => cand.preExecRows ?? []).sort(byExit);
+  const passedExec = [...laneBest.values()].flatMap(cand => cand.evidenceRows ?? []).sort(byExit);
+  const exec: ExecReplay | undefined = evidenceRule ? {
+    shortN: execShortN,
+    qualifiedLanes: laneBest.size,
+    incomingLanes: [...laneBest.values()].filter(cand => cand.preExecRows?.length).length,
+    incoming: statsOf(incoming, equity0),
+    passed: statsOf(passedExec, equity0),
+    insufficient: [...laneBest.values()].reduce((total, cand) => total + (cand.execInsufficient ?? 0), 0),
+    belowPf: [...laneBest.values()].reduce((total, cand) => total + (cand.execBelowPf ?? 0), 0),
+    overlap,
+  } : undefined;
   const book = { ...bookStats, mode, label };
   const fills: SimFill[] = (input.keepAll ? bookTrades : bookTrades.slice(-40)).map((t) => ({
     entryTs: t.entryTs ?? m.t[t.entryBar] ?? fwdFromTs,
@@ -2095,6 +2155,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     baseline,
     coordinated,
     book,
+    exec,
     gate,
     lanes: input.keepAll ? laneRows : top,
     equity: equityCurve(bookTrades, m.t, fwdFromTs, toTs + intervalMin * 60_000, equity0),

@@ -57,7 +57,8 @@ test("signed adapter polls settlement after one submission and never assumes req
       return Response.json({ code: 0, data: { order: { orderID: orderId, status: "NEW", price: "99" } } });
     }
     calls.push("query");
-    assert.equal(url.searchParams.get("orderId"), orderId);
+    if (failSubmit) assert.match(url.searchParams.get("clientOrderId") ?? "", /^cts-s-[a-f0-9]{32}$/);
+    else assert.equal(url.searchParams.get("orderId"), orderId);
     return Response.json({ code: 0, data: { order: { status: "CANCELED", executedQty: "0.5", avgPrice: "101" } } });
   });
   const params = {
@@ -67,10 +68,11 @@ test("signed adapter polls settlement after one submission and never assumes req
   assert.deepEqual(await bingxMarketOrder(params), { orderId, qty: 0.5, avgPrice: 101 });
   assert.deepEqual(calls, ["contracts", "submit", "query"]);
   failSubmit = true;
-  const uncertain = await bingxMarketOrder(params);
-  assert.ok("error" in uncertain && uncertain.uncertain);
-  assert.match(uncertain.error, /^cts-s-[a-f0-9]{32}: mock transport timeout$/);
-  assert.deepEqual(calls, ["contracts", "submit", "query", "submit"]);
+  const recovered = await bingxMarketOrder(params);
+  assert.ok("qty" in recovered);
+  assert.equal(recovered.qty, 0.5);
+  assert.equal(recovered.avgPrice, 101);
+  assert.deepEqual(calls, ["contracts", "submit", "query", "submit", "query"]);
 });
 
 test("production balance retries signed reads against a refreshed exchange clock", async (t) => {
@@ -91,4 +93,40 @@ test("production balance retries signed reads against a refreshed exchange clock
   });
   assert.deepEqual(await readBingxBalance({ key: "dummy", secret: "dummy" }, "prod"), { equity: 4, availableMargin: 3.8 });
   assert.deepEqual(calls, ["clock", "balance", "clock", "balance"]);
+});
+
+
+test("working order is canceled by its own client ID then reconciled from the terminal quantity", async (t) => {
+  let clientId = "";
+  let submitted = 0;
+  let canceled = 0;
+  t.mock.method(globalThis, "fetch", async (input: string, init?: RequestInit) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith("/quote/contracts")) {
+      return Response.json({ code: 0, data: [{ symbol: "MOCK-USDT", status: 1, size: "0.1", quantityPrecision: 1 }] });
+    }
+    assert.ok(url.pathname.endsWith("/trade/order"));
+    if (init?.method === "POST") {
+      submitted++;
+      clientId = url.searchParams.get("clientOrderId") ?? "";
+      throw new Error("ambiguous response");
+    }
+    assert.match(clientId, /^cts-s-[a-f0-9]{32}$/);
+    assert.equal(url.searchParams.get("clientOrderId"), clientId);
+    assert.equal(url.searchParams.get("symbol"), "MOCK-USDT");
+    if (init?.method === "DELETE") {
+      canceled++;
+      return Response.json({ code: 0, data: {} });
+    }
+    return Response.json({ code: 0, data: {
+      status: canceled ? "CANCELED" : "PARTIALLYFILLED", executedQty: "0.3", avgPrice: "105",
+    } });
+  });
+  const result = await bingxMarketOrder({
+    keys: { key: "dummy", secret: "dummy" },
+    base: "MOCK", side: "SELL", qty: 1, reduceOnly: true,
+  });
+  assert.deepEqual(result, { orderId: clientId, qty: 0.3, avgPrice: 105 });
+  assert.equal(submitted, 1);
+  assert.equal(canceled, 1);
 });

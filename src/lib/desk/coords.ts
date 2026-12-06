@@ -85,8 +85,8 @@ export function pfBetween(win: number[], loss: number[], start: number, end: num
   return w / l;
 }
 
-export function effectiveMinPf(floor: number, samples: number, auto: boolean): number {
-  return floor + (auto ? 0.1 * Math.sqrt(12 / Math.max(1, samples)) : 0);
+export function effectiveMinPf(floor: number, samples: number, auto: boolean, margin = 0.04): number {
+  return floor + (auto ? margin * Math.sqrt(12 / Math.max(1, samples)) : 0);
 }
 
 export interface StagePf {

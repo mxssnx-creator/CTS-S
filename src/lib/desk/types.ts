@@ -57,6 +57,7 @@ export interface Settings {
   lastN: number;
   evidenceHistory: number;
   evidenceLast: number;
+  execShortN: number;
   blockPauseBars: number;
   researchSignals: number;
   autoPf: number;
@@ -288,7 +289,19 @@ export interface SimGate {
   pfOrderRatio: number;
 }
 
+export interface ExecReplay {
+  shortN: number;
+  qualifiedLanes: number;
+  incomingLanes: number;
+  incoming: SimStats;
+  passed: SimStats;
+  insufficient: number;
+  belowPf: number;
+  overlap: number;
+}
+
 export interface SimReport {
+  exec?: ExecReplay;
   intervalMin: number;
   fromTs: number;
   toTs: number;

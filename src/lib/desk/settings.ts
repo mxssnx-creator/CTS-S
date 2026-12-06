@@ -42,6 +42,7 @@ export const DEFAULT_SETTINGS: Settings = {
   lastN: 3,
   evidenceHistory: EVIDENCE_WINDOWS.history,
   evidenceLast: EVIDENCE_WINDOWS.last,
+  execShortN: 0,
   blockPauseBars: 0,
   researchSignals: 0,
   autoPf: 0,
@@ -106,6 +107,7 @@ export function clampSettings(next: Settings): Settings {
   s.lastN = snapStep(s.lastN, 1, 6, 1);
   s.evidenceHistory = Math.round(clamp(s.evidenceHistory, 12, MAX_EVIDENCE_WINDOW));
   s.evidenceLast = Math.round(clamp(s.evidenceLast, 12, MAX_EVIDENCE_WINDOW));
+  s.execShortN = s.execShortN >= 10 ? snapStep(s.execShortN, 10, 25, 5) : 0;
   s.autoPf = Math.round(clamp(s.autoPf, 0, 1));
   s.researchSignals = Math.round(clamp(s.researchSignals, 0, 1));
   s.blockPauseBars = Math.round(clamp(s.blockPauseBars, 0, 60));
@@ -183,6 +185,7 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("lastN", "Last window", 1, 6, 1, 0, "Windows"),
   slider("evidenceHistory", "Evidence older closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
   slider("evidenceLast", "Evidence recent closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
+  slider("execShortN", "Exec short closes (0 bypass)", 0, 25, 5, 0, "Windows"),
   slider("autoPf", "Auto PF sample adjustment", 0, 1, 1, 0, "Windows"),
   slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),
   slider("blockPauseBars", "Replay loss pause bars", 0, 60, 1, 0, "Windows"),
