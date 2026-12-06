@@ -1,3 +1,4 @@
+import { DEFAULT_PREHISTORY_DAYS, EVIDENCE_WINDOWS, MAX_EVIDENCE_WINDOW } from "./evidence";
 import type { Settings, VenueId } from "./types";
 import { positionCostRate, snapStep } from "./coords";
 import { RANK_LABELS } from "./universe";
@@ -39,6 +40,11 @@ export const DEFAULT_SETTINGS: Settings = {
   longN: 20,
   shortN: 12,
   lastN: 3,
+  evidenceHistory: EVIDENCE_WINDOWS.history,
+  evidenceLast: EVIDENCE_WINDOWS.last,
+  blockPauseBars: 0,
+  researchSignals: 0,
+  autoPf: 0,
   axisCont: 5,
   axisPause: 3,
   trailMode: 3,
@@ -47,10 +53,11 @@ export const DEFAULT_SETTINGS: Settings = {
   tp1Frac: 0.34,
   tp2Frac: 0.33,
   arbMinBps: 12,
-  symbolCount: 20,
-  rankMode: 0,
-  forwardDays: 7,
-  posNeed: 3,
+  symbolCount: 120,
+  rankMode: 1,
+  forwardDays: 5,
+  preHistoryDays: DEFAULT_PREHISTORY_DAYS,
+  posNeed: 2,
   bingxEnv: 1,
 };
 
@@ -97,6 +104,11 @@ export function clampSettings(next: Settings): Settings {
   s.longN = snapStep(s.longN, 8, 48, 4);
   s.shortN = snapStep(s.shortN, 4, 36, 4);
   s.lastN = snapStep(s.lastN, 1, 6, 1);
+  s.evidenceHistory = Math.round(clamp(s.evidenceHistory, 12, MAX_EVIDENCE_WINDOW));
+  s.evidenceLast = Math.round(clamp(s.evidenceLast, 12, MAX_EVIDENCE_WINDOW));
+  s.autoPf = Math.round(clamp(s.autoPf, 0, 1));
+  s.researchSignals = Math.round(clamp(s.researchSignals, 0, 1));
+  s.blockPauseBars = Math.round(clamp(s.blockPauseBars, 0, 60));
   s.axisCont = Math.round(clamp(s.axisCont, 1, 12));
   s.axisPause = Math.round(clamp(s.axisPause, 1, 12));
   s.trailMode = Math.round(clamp(s.trailMode, 0, 3));
@@ -105,9 +117,10 @@ export function clampSettings(next: Settings): Settings {
   s.tp1Frac = clamp(s.tp1Frac, 0.2, 0.5);
   s.tp2Frac = clamp(s.tp2Frac, 0.2, 0.5);
   s.arbMinBps = clamp(s.arbMinBps, 4, 80);
-  s.symbolCount = Math.round(clamp(s.symbolCount, 8, 48));
+  s.symbolCount = Math.round(clamp(s.symbolCount, 8, 120));
   s.rankMode = Math.round(clamp(s.rankMode, 0, 3));
   s.forwardDays = Math.round(clamp(s.forwardDays, 3, 14));
+  s.preHistoryDays = Math.round(clamp(s.preHistoryDays, 14, 45));
   s.posNeed = Math.round(clamp(s.posNeed, 2, 4));
   s.bingxEnv = Math.round(clamp(s.bingxEnv, 0, 1));
   return s;
@@ -168,16 +181,22 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("longN", "Long window", 8, 48, 4, 0, "Windows"),
   slider("shortN", "Short window", 4, 36, 4, 0, "Windows"),
   slider("lastN", "Last window", 1, 6, 1, 0, "Windows"),
+  slider("evidenceHistory", "Evidence older closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
+  slider("evidenceLast", "Evidence recent closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
+  slider("autoPf", "Auto PF sample adjustment", 0, 1, 1, 0, "Windows"),
+  slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),
+  slider("blockPauseBars", "Replay loss pause bars", 0, 60, 1, 0, "Windows"),
   slider("posNeed", "Last 1–4 windows that must pass", 2, 4, 1, 0, "Windows"),
   slider("minPf", "Min profit factor", 1.01, 2.5, 0.01, 2, "Windows"),
   slider("pfOrderRatio", "PF / orders ratio", 1, 10, 1, 0, "Windows"),
   slider("trailMode", "Trail mode 0–3", 0, 3, 1, 0, "Windows"),
   slider("trailDyn", "Dynamic trail", 0.1, 0.8, 0.1, 1, "Windows"),
   slider("minDistMult", "Min distance × cost", 1.2, 8, 0.1, 1, "Windows"),
-  slider("symbolCount", "Symbols", 8, 48, 1, 0, "Universe"),
+  slider("symbolCount", "Symbols", 8, 120, 1, 0, "Universe"),
   slider("rankMode", "Order symbols by", 0, 3, 1, 0, "Universe"),
   slider("bingxEnv", "BingX book", 0, 1, 1, 0, "Universe"),
   slider("forwardDays", "Forward days", 3, 14, 1, 0, "Universe"),
+  slider("preHistoryDays", "Replay prehistory days", 14, 45, 1, 0, "Universe"),
   slider("volumeRatio", "Volume ratio", 0, 0.6, 0.01, 2, "Universe"),
   slider("slipOfFees", "Slippage of fees", 0, 0.5, 0.01, 2, "Costs"),
   slider("bingxTaker", "BingX taker", 0.0001, 0.001, 0.0001, 4, "Costs"),

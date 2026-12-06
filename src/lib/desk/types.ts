@@ -55,6 +55,11 @@ export interface Settings {
   longN: number;
   shortN: number;
   lastN: number;
+  evidenceHistory: number;
+  evidenceLast: number;
+  blockPauseBars: number;
+  researchSignals: number;
+  autoPf: number;
   /** Max same-direction positions the axis will add. 1–8. */
   axisCont: number;
   /** Losing closes that arm a one-at-a-time cooldown. 1–8. */
@@ -67,12 +72,13 @@ export interface Settings {
   tp1Frac: number;
   tp2Frac: number;
   arbMinBps: number;
-  /** How many symbols the sim and the live scan walk. Forced majors always stay. 8–48, default 20. */
+  /** How many symbols the sim and the live scan walk. Forced majors always stay. 8–120, default 120. */
   symbolCount: number;
   /** 0 = 1h change, 1 = 24h volume, 2 = 1h volatility, 3 = exchange order. */
   rankMode: number;
   /** Forward window of the sim, in days. */
   forwardDays: number;
+  preHistoryDays: number;
   /** How many of the last-1..4 outcome windows must pass. 2–4. */
   posNeed: number;
   /** 0 = real BingX signed host. 1 = x02 simulated (VST). Default 1. */
@@ -142,6 +148,8 @@ export interface QuoteRow {
   bybit: number | null;
   bid: number | null;
   ask: number | null;
+  scanState?: "evaluated" | "blocked" | "error" | "pending";
+  scanReason?: string;
 }
 
 export interface DeskSnapshot {
@@ -184,6 +192,7 @@ export interface DeskSnapshot {
   lastTickTs: number;
   settings: Settings;
   notes: string[];
+  scan?: { requested: number; active: number; evaluated: number; warmed: number; pending?: number; blocked?: number; errors?: number };
   quotes: QuoteRow[];
 }
 
@@ -220,9 +229,20 @@ export interface SimLane {
   axisLongPf: number;
   axisShortPf: number;
   axisLastPf: number;
+  block?: {
+    qualified: boolean;
+    reason: string;
+    historyPf: number | null;
+    recentPf: number | null;
+    validationTrades: number;
+    validationPf: number;
+    forwardSignals: number;
+    forwardEvaluated: boolean;
+  };
 }
 
 export interface SimHour {
+  /** UTC epoch hour of the exit candle. */
   hour: number;
   net: number;
   trades: number;
@@ -242,6 +262,10 @@ export interface SimFill {
   side: Side;
   net: number;
   reason: string;
+  lane?: string;
+  notional?: number;
+  stopRate?: number;
+  targetRate?: number;
 }
 
 export interface SimGate {

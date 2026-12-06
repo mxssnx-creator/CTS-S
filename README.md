@@ -17,3 +17,11 @@ Hard caps live in `src/lib/desk/settings.ts`. Max 35% of equity per trade, 3 pos
 BingX symbols are `BTC-USDT`. Bybit symbols are `BTCUSDT`. If Bybit answers HTTP 403 from the host country, that sleeve stays offline and its prices stay `unknown`. The desk does not invent them.
 
 Not financial advice. A stop is not a promise if the book gaps.
+
+## Replay defaults
+
+The coordinated replay uses 120 symbols, 28 days of contiguous prehistory, and a five-day forward period. The default evidence windows are 16 older closes and 12 recent closes. Fixed PF is enabled by default, with a configurable minimum of 1.15 and stricter qualification floors where required. Auto PF can raise those floors using sample size. Experimental signals and the per-direction replay loss pause are available in settings.
+
+Block qualifies each replay lane on completed prehistory. Failed lanes skip the forward simulation. Axis ranks the qualified families using held-out qualification data, then allocates forward trades. The reference baseline has its own forward path for comparison.
+
+The replay loader reports an incomplete 120-symbol roster when it cannot obtain the full requested contiguous window. The signed entry path continues to require scoped evidence from completed, verified paper trades. Simulated results do not seed signed-entry eligibility.

@@ -1,0 +1,38 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { evidenceAt, evidencePrefix, liveEvidence, LIVE_EVIDENCE } from "./evidence.ts";
+
+const old = Array.from({ length: 8 }, () => [2, -1]).flat();
+const recent = Array.from({ length: 6 }, () => [2, -1]).flat();
+const count = old.length + recent.length;
+
+test("signed qualification requires two independent fully populated profitable windows", () => {
+  assert.equal(LIVE_EVIDENCE.history, 16);
+  assert.equal(LIVE_EVIDENCE.last, 12);
+  const passing = [...old, ...recent];
+  assert.equal(liveEvidence(passing, 1.15), true);
+  assert.equal(liveEvidence(passing.slice(1), 1.15), false);
+  assert.equal(liveEvidence([...old, ...recent.map((n) => n > 0 ? 1 : -2)], 1.15), false);
+  assert.equal(liveEvidence(passing, 2.01), false);
+  assert.equal(liveEvidence([...old, ...recent.slice(1), NaN], 1.15), false);
+  assert.equal(liveEvidence(new Array(count).fill(2), 1.15), false);
+});
+
+test("future trade outcomes never vote at an earlier entry", () => {
+  const nets = [...old, ...recent];
+  const a = evidenceAt(evidencePrefix(nets), count, LIVE_EVIDENCE);
+  const b = evidenceAt(evidencePrefix([...nets, -9, -9, -9, -9]), count, LIVE_EVIDENCE);
+  assert.deepEqual(a, b);
+  assert.equal(a.ok, true);
+  assert.equal(evidenceAt(evidencePrefix([...nets, -9, -9, -9, -9]), count + 4, LIVE_EVIDENCE).ok, false);
+});
+
+
+test("Auto PF raises a sparse window floor and never relaxes the configured minimum", () => {
+  const corner = evidencePrefix([...old, ...recent]);
+  const ordinary = evidenceAt(corner, count, LIVE_EVIDENCE);
+  const adjusted = evidenceAt(corner, count, { ...LIVE_EVIDENCE, autoPf: true });
+  assert.equal(ordinary.recentFloor, LIVE_EVIDENCE.lastPf);
+  assert.ok(adjusted.recentFloor > ordinary.recentFloor);
+  assert.ok(adjusted.olderFloor > ordinary.olderFloor);
+});

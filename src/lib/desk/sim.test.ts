@@ -135,3 +135,57 @@ function noisy(n: number, step: number, start: number, wobble: number, seed: num
   }
   return out;
 }
+
+test("selection and sizing use pre-history, while hourly output uses dated exits", async () => {
+  const bases = ["BTC", "ETH", "SOL", "DOGE"];
+  const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
+  const options = { bases, series, intervalMin: 30, forwardDays: 5, maxStopRate: 0.02, keepAll: true };
+  const clean = runSim(options);
+  const fwd = series[0]!.findIndex((bar) => bar.t === clean.fwdFromTs);
+  assert.equal(720 - fwd, 240);
+  const perturbed = series.map((row) => row.map((bar, i) => {
+    return i < fwd ? bar : { ...bar, o: bar.o * 0.5, h: bar.h * 0.5, l: bar.l * 0.5, c: bar.c * 0.5 };
+  }));
+  const stressed = runSim({ ...options, series: perturbed });
+  assert.equal(stressed.book.label, clean.book.label);
+  assert.deepEqual(stressed.gate, clean.gate);
+  assert.ok(clean.fills.length > 0);
+  assert.ok(clean.fills.every((fill) => fill.stopRate! <= 0.02));
+  assert.deepEqual(clean.hours.map(({ hour }) => hour), [...new Set(clean.fills.map((fill) => Math.floor(fill.exitTs / 3_600_000)))]);
+  const { runSimAsync } = await import("./sim.ts");
+  const [asyncClean, asyncStressed] = await Promise.all([runSimAsync(options), runSimAsync({ ...options, series: perturbed })]);
+  assert.deepEqual(asyncClean, clean);
+  assert.deepEqual(asyncStressed, stressed);
+});
+
+test("incomplete or misaligned candle tapes fail explicitly", () => {
+  const bases = ["BTC", "ETH"];
+  const series = bases.map(() => walk(700, 0.002, 100));
+  assert.throws(() => runSim({ bases, series: [series[0]!, series[1]!.slice(1)], intervalMin: 30 }), /aligned candles/);
+  assert.throws(() => runSim({ bases, series, intervalMin: 30, forwardDays: 20 }), /Not enough/);
+});
+
+
+test("evidence mode stays flat when no position qualifies, even if the reference trades", () => {
+  const bases = ["BTC", "ETH", "SOL", "DOGE"];
+  const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
+  const report = runSim({
+    bases, series, intervalMin: 30, entryPolicy: "evidence",
+    evidence: { history: 16, last: 8, minPf: 100, lastPf: 100 },
+  });
+  assert.ok(report.baseline.trades > 0);
+  assert.equal(report.book.trades, 0);
+  assert.equal(report.book.label, "FLAT");
+  assert.equal(report.passed, 0);
+});
+
+
+test("evidence mode accounts for every lane and excludes 60-minute execution", () => {
+  const bases = ["BTC", "ETH", "SOL", "DOGE"];
+  const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
+  assert.throws(() => runSim({ bases, series, intervalMin: 60 }), /60-minute execution is disabled/);
+  const report = runSim({ bases, series, intervalMin: 30, entryPolicy: "evidence", keepAll: true });
+  assert.equal(report.lanes.length, report.processed);
+  assert.ok(report.lanes.every((lane) => lane.block));
+  assert.equal(report.lanes.filter((lane) => lane.block?.qualified).length, report.passed);
+});
