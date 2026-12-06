@@ -366,11 +366,12 @@ async function bingxSignedGet(
   return { error: last };
 }
 
-async function bingxSignedPost(
+async function bingxSignedWrite(
   book: BingxBook,
   path: string,
   keys: KeyPair,
   fields: Record<string, string>,
+  method: "POST" | "DELETE" = "POST",
 ): Promise<{ status: number; text: string } | { error: string }> {
   const now = await signedTime(book);
   if (now === null) return { error: "BingX server clock unavailable" };
@@ -378,7 +379,7 @@ async function bingxSignedPost(
   const signature = signHex(keys.secret, qs);
   try {
     const res = await fetch(`${bingxHost(book)}${path}?${qs}&signature=${signature}`, {
-      method: "POST",
+      method,
       headers: { "X-BX-APIKEY": keys.key, accept: "application/json" },
       signal: AbortSignal.timeout(8000),
     });
@@ -583,51 +584,49 @@ export async function bingxMarketOrder(opts: {
     type: "MARKET",
   };
   if (opts.reduceOnly && !hedge) fields.reduceOnly = "true";
-  const res = await bingxSignedPost(book, "/openApi/swap/v2/trade/order", opts.keys, fields);
-  if ("error" in res) return { error: `${clientOrderId}: ${res.error}`, uncertain: true };
-  const orderId = orderIdFromText(res.text);
-  let json: { code?: number; msg?: string; data?: { order?: BingxOrderView } };
-  try {
-    json = JSON.parse(res.text) as typeof json;
-  } catch {
-    return { error: "order response was not JSON", uncertain: true };
+  const path = "/openApi/swap/v2/trade/order";
+  const res = await bingxSignedWrite(book, path, opts.keys, fields);
+  const submitted = "error" in res ? null : readBingxOrder(res.text);
+  if (!("error" in res) && typeof submitted?.code === "number" && res.status < 500 && submitted.code !== 0) {
+    return { error: submitted.msg || `HTTP ${res.status}` };
   }
-  if (res.status >= 400 || json.code !== 0) {
-    return { error: json.msg || `HTTP ${res.status}`, uncertain: res.status >= 500 };
-  }
-  if (!orderId) return { error: "order id was not an exact string", uncertain: true };
-  const acknowledged = settledBingxFill(json.data?.order, qty);
-  if (acknowledged) return { orderId, ...acknowledged };
+  let orderId = "error" in res ? null : orderIdFromText(res.text);
+  const confirmed = submitted?.code === 0 ? settledBingxFill(submitted.order, qty) : null;
+  if (confirmed) return { orderId: orderId ?? clientOrderId, ...confirmed };
+
+  const identity = () => ({ symbol: `${opts.base}-USDT`, ...(orderId ? { orderId } : { clientOrderId }) });
+  const query = async () => {
+    const current = await bingxSignedGet(book, path, opts.keys, identity());
+    if ("error" in current || current.status >= 400) return null;
+    const parsed = readBingxOrder(current.text);
+    if (parsed?.code !== 0) return null;
+    orderId ??= orderIdFromText(current.text);
+    return settledBingxFill(parsed.order, qty);
+  };
   for (const delay of [0, 250, 750]) {
     if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
-    const current = await bingxOrder(opts.keys, book, opts.base, orderId);
-    if (!("error" in current)) {
-      const confirmed = settledBingxFill(current, qty);
-      if (confirmed) return { orderId, ...confirmed };
-    }
+    const fill = await query();
+    if (fill) return { orderId: orderId ?? clientOrderId, ...fill };
   }
-  return { error: `order ${orderId} (${clientOrderId}) requires exchange reconciliation`, uncertain: true };
+
+  // Cancel only the submitted order; a cancel acknowledgement alone is not a fill.
+  await bingxSignedWrite(book, path, opts.keys, identity(), "DELETE");
+  let afterCancel = await query();
+  if (!afterCancel) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    afterCancel = await query();
+  }
+  if (afterCancel) return { orderId: orderId ?? clientOrderId, ...afterCancel };
+  return { error: `${clientOrderId} requires exchange reconciliation${"error" in res ? `: ${res.error}` : ""}`, uncertain: true };
 }
 
-export async function bingxOrder(
-  keys: KeyPair,
-  book: BingxBook,
-  base: string,
-  orderId: string,
-): Promise<BingxOrderView | { error: string }> {
-  const res = await bingxSignedGet(book, "/openApi/swap/v2/trade/order", keys, {
-    orderId,
-    symbol: `${base}-USDT`,
-  });
-  if ("error" in res) return res;
-  let json: { code?: number; msg?: string; data?: { order?: BingxOrderView } };
+function readBingxOrder(text: string): { code?: number; msg?: string; order?: BingxOrderView } | null {
   try {
-    json = JSON.parse(res.text) as typeof json;
+    const payload = JSON.parse(text) as { code?: number; msg?: string; data?: BingxOrderView & { order?: BingxOrderView } } | null;
+    return payload && { code: payload.code, msg: payload.msg, order: payload.data?.order ?? payload.data };
   } catch {
-    return { error: "order query was not JSON" };
+    return null;
   }
-  if (res.status >= 400 || json.code !== 0) return { error: json.msg || `HTTP ${res.status}` };
-  return json.data?.order ?? { error: "order details unknown" };
 }
 
 export async function bybitSigned<T>(opts: {

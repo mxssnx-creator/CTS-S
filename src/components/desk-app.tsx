@@ -1,3 +1,4 @@
+import { EXEC_SHORT_WINDOWS } from "@/lib/desk/evidence";
 import { useEffect, useState } from "react";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, YAxis } from "recharts";
 import { Activity, Lock, Octagon, Radio, Shield } from "lucide-react";
@@ -529,6 +530,17 @@ function RiskPanel({ snap, onSave }: { snap: DeskSnapshot; onSave: (values: Sett
 
 function SliderField({ spec, value, onChange }: { spec: SliderSpec; value: number; onChange: (n: number) => void }) {
   const shown = Number.isFinite(value) ? value : spec.min;
+  if (spec.key === "execShortN") {
+    return (
+      <label className="flex flex-col gap-1 text-xs text-muted">
+        {spec.label}
+        <select className="rounded border border-line bg-bg p-2 text-fg" value={shown}
+          onChange={(event) => onChange(Number(event.target.value))}>
+          {EXEC_SHORT_WINDOWS.map(n => <option key={n} value={n}>{n === 0 ? "Bypass" : n}</option>)}
+        </select>
+      </label>
+    );
+  }
   return (
     <label className="flex flex-col gap-1 text-xs text-muted">
       <span className="flex items-center justify-between gap-3">
@@ -643,7 +655,7 @@ function showPf(n: number | null | undefined): string {
   return n.toFixed(2);
 }
 
-const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "researchSignals", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
+const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "researchSignals", "autoPf", "execShortN", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
 
 function SimPanel({
   sim,
@@ -697,6 +709,13 @@ function SimPanel({
             <Stat label="Drawdown" value={money(sim.book.maxDd)} sub={`${sim.book.trades} closes`} />
           </div>
           <p className="text-xs text-muted">{sim.headline}</p>
+          {sim.exec && (
+            <p className="text-xs text-muted">
+              Exec short {sim.exec.shortN || "off"} · {sim.exec.incoming.trades} opportunities at PF {showPf(sim.exec.incoming.pf)}
+              {" → "}{sim.exec.passed.trades} passed at PF {showPf(sim.exec.passed.pf)}
+              {" · "}{sim.exec.insufficient} lacked samples · {sim.exec.belowPf} failed PF · {sim.exec.overlap} overlapped
+            </p>
+          )}
           <div className="h-36 rounded-lg border border-line bg-panel p-2">
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart data={sim.equity}>

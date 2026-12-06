@@ -6,8 +6,10 @@ export interface EvidenceRule {
   minPf: number;
   lastPf: number;
   autoPf?: boolean;
+  autoMargin?: number;
 }
 
+export const EXEC_SHORT_WINDOWS: readonly number[] = [0, 10, 15, 20, 25];
 export const DEFAULT_PREHISTORY_DAYS = 28;
 export const EVIDENCE_WINDOWS = { history: 16, last: 12 } as const;
 export const MAX_EVIDENCE_WINDOW = 60;
@@ -42,17 +44,30 @@ export function evidenceAt(prefix: EvidencePrefix, count: number, rule: Evidence
     prefix.losses[recent]! - prefix.losses[start]! >= 2 &&
     prefix.wins[count]! - prefix.wins[recent]! >= 2 &&
     prefix.losses[count]! - prefix.losses[recent]! >= 1;
-  const olderFloor = effectiveMinPf(rule.minPf, rule.history, rule.autoPf ?? false);
-  const recentFloor = effectiveMinPf(rule.lastPf, rule.last, rule.autoPf ?? false);
+  const olderFloor = effectiveMinPf(rule.minPf, rule.history, rule.autoPf ?? false, rule.autoMargin);
+  const recentFloor = effectiveMinPf(rule.lastPf, rule.last, rule.autoPf ?? false, rule.autoMargin);
   return { ok: mixed && clearsNeutral(historyPf, olderFloor) && clearsNeutral(recentPf, recentFloor),
     historyPf, recentPf, olderFloor, recentFloor };
 }
 
-export function liveEvidence(nets: number[], minPf: number, windows: Pick<EvidenceRule, "history" | "last" | "autoPf"> = LIVE_EVIDENCE) {
+export function positiveExecAt(prefix: EvidencePrefix, count: number, shortN: number, floor: number,
+  autoPf: boolean, autoMargin?: number) {
+  if (shortN === 0) return { ok: true, reason: "bypass", pf: null };
+  const start = count - shortN;
+  if (start < 0 || count >= prefix.win.length) return { ok: false, reason: "insufficient", pf: null };
+  const pf = pfBetween(prefix.win, prefix.loss, start, count);
+  const passed = prefix.wins[count]! - prefix.wins[start]! >= 2 &&
+    clearsNeutral(pf, effectiveMinPf(floor, shortN, autoPf, autoMargin));
+  return { ok: passed, reason: passed ? "passed" : "min-pf", pf };
+}
+
+export function liveEvidence(nets: number[], minPf: number, windows: Pick<EvidenceRule, "history" | "last" | "autoPf"> = LIVE_EVIDENCE, execShortN = 0) {
   if (!nets.every(Number.isFinite)) return false;
-  return evidenceAt(evidencePrefix(nets), nets.length, {
+  const prefix = evidencePrefix(nets);
+  const ok = evidenceAt(prefix, nets.length, {
     ...windows,
     minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
     lastPf: Math.max(LIVE_EVIDENCE.lastPf, minPf),
   }).ok;
+  return ok && positiveExecAt(prefix, nets.length, execShortN, Math.max(minPf, LIVE_EVIDENCE.lastPf), windows.autoPf ?? false).ok;
 }
