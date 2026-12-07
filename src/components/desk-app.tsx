@@ -662,7 +662,7 @@ function SimPanel({
     <section className="flex flex-col gap-3">
       <div className="rounded-lg border border-line bg-panel p-3 text-sm leading-relaxed">
         <p>
-          The replay evaluates 30-minute BingX candles with disjoint Last-N windows and exact parent-to-child stage progression. Exec Short evaluates independent positive PF windows of 10, 15, and 20 completed samples. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
+          The replay evaluates 30-minute BingX candles with disjoint Last-N windows and exact parent-to-child stage progression. Exec Short uses a positive PF window of {settings.execShortN} completed samples. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <button type="button" className="rounded border border-line px-3 py-1 text-xs"

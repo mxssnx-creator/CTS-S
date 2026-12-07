@@ -1,10 +1,10 @@
 import { clearsNeutral, effectiveMinPf } from "./coords.ts";
-import { BASE_SHORT_NS, evidencePrefix, evidenceWindowPf, type EvidenceRule, type StageLast } from "./evidence.ts";
+import { BASE_SHORT_NS, EXEC_SHORT_N, evidencePrefix, evidenceWindowPf, type EvidenceRule, type StageLast } from "./evidence.ts";
 
 export const STAGES = ["base", "main", "real", "exec"] as const;
 export type Stage = typeof STAGES[number];
 export const NEGATIVE_LAST_NS = [0, 1, 2, 3, 4, 5] as const;
-export const EXEC_SHORT_NS = [10, 15, 20] as const;
+export const EXEC_SHORT_NS = [EXEC_SHORT_N] as const;
 export const BASE_LONG_NS = [10, 20, 30, 40, 50, 60] as const;
 
 export interface StageWindows { long: readonly number[]; short: readonly number[]; last: readonly number[] }

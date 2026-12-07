@@ -27,9 +27,9 @@ The coordinated replay uses 120 symbols, 56 days of contiguous prehistory after 
 | Base | 10, 20, 30, 40, 50, 60 | 6, 9, 12 | 0, 1, 2, 3, 4, 5 |
 | Main | 0 | 0 | 0, 1, 2, 3, 4, 5 |
 | Real | 0 | 0 | 0, 1, 2, 3, 4, 5 |
-| Exec | 0 | 10, 15, 20 | 0, 1, 2, 3, 4, 5 |
+| Exec | 0 | 20 | 0, 1, 2, 3, 4, 5 |
 
-A nonzero stage window requires its full sample count. Long, Short and Last are disjoint, oldest to newest. Last is negative-only and zero bypasses its check. Main and Real can each enable an extra positive Long or Short window in Settings. Exec can enable an extra Long window while keeping the three positive Short branches. Auto PF applies to each window using its size. Each approved configuration creates an exact child identity and feeds only its own chronological admitted closes into the next stage. Account and replay exposure limits apply to allocation after evaluation.
+A nonzero stage window requires its full sample count. Long, Short and Last are disjoint, oldest to newest. Last is negative-only and zero bypasses its check. Main and Real can each enable an extra positive Long or Short window in Settings. Exec uses one positive Short window of 20 closes with independent Last branches. Settings can enable an extra Exec Long window. Auto PF applies to each window using its size. Each approved configuration creates an exact child identity and feeds only its own chronological admitted closes into the next stage. Account and replay exposure limits apply to allocation after evaluation.
 
 Axis is an additional coordination strategy. It can project Previous 0/4/6/8/10/12, Last sign 0–4 and actual-position Continuous and Pause inputs as separate coordination identities. The candle replay has no confirmed active-position source for Continuous, so its Continuous coordinate is zero. Axis comparisons and holdout checks do not change stage evidence. Replay may allocate independently qualified Axis candidates subject to budget and duplicate-entry protection.
 
