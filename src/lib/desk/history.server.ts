@@ -166,7 +166,7 @@ export async function loadHourCloses(base: Base): Promise<{ prev: number; last: 
 }
 
 async function liquidUniverse(mode: RankMode, count: number, contracts?: ReadonlySet<string>,
-  onCandidates?: (rows: UniverseRow[]) => void): Promise<{ rows: UniverseRow[]; note: string } | { error: string }> {
+  onCandidates?: (rows: UniverseRow[]) => void): Promise<{ rows: UniverseRow[]; reserve: UniverseRow[]; note: string } | { error: string }> {
   const res = await getText(`${BINGX}/openApi/swap/v2/quote/ticker`);
   if (!res.ok) return { error: `Ticker ${res.error}` };
   let payload: { code?: number; data?: unknown; msg?: string };
@@ -203,6 +203,7 @@ async function liquidUniverse(mode: RankMode, count: number, contracts?: Readonl
   for (const base of forced) {
     if (seen.has(base)) continue;
     probe.push({ base, quoteVol24h: 0, chg1h: 0, vol1h: 0, exchangeRank: 10_000 });
+    seen.add(base);
   }
   if (mode === "chg1h" || mode === "vol1h") {
     const hour = 3_600_000;
@@ -226,7 +227,7 @@ async function liquidUniverse(mode: RankMode, count: number, contracts?: Readonl
       row.vol1h = stats.vol1h;
     });
   }
-  return { rows: probe, note: `${probe.length} liquid USDT swaps` };
+  return { rows: probe, reserve: draft.filter(row => !seen.has(row.base)), note: `${probe.length} ranked USDT swaps` };
 }
 
 /** Ranked names for the live scan. Open x02 contracts fill the list; majors always stay. */
@@ -289,7 +290,10 @@ export async function loadSwapHistory(req: HistoryRequest = {}): Promise<History
 async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: number, preHistoryDays: number, cutoff: number, includePack: boolean): Promise<HistoryResult> {
   const universe = await liquidUniverse(mode, count);
   if ("error" in universe) return universe;
-  const ranked = selectBases(universe.rows, mode, universe.rows.length + BASES.length);
+  const ranked = [
+    ...selectBases(universe.rows, mode, universe.rows.length + BASES.length),
+    ...selectBases(universe.reserve, "vol24h", universe.reserve.length, []),
+  ];
   const ok: { base: string; rows: Candle[] }[] = [];
   const failed: string[] = [];
   const span = 30 * 60_000;
