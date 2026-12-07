@@ -662,7 +662,7 @@ function SimPanel({
     <section className="flex flex-col gap-3">
       <div className="rounded-lg border border-line bg-panel p-3 text-sm leading-relaxed">
         <p>
-          The replay evaluates 30-minute BingX candles with older and recent evidence blocks for each lane. Exec Short requires positive PF over 10 completed samples. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
+          The replay evaluates 30-minute BingX candles with independent 6, 9, and 12-close Base Short windows per configuration and direction. Exec Short requires positive PF over 10 completed samples. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <button type="button" className="rounded border border-line px-3 py-1 text-xs"
@@ -807,7 +807,9 @@ function SimPanel({
                     <td className="px-3 py-2">
                       {showPf(l.axisLongPf)}/{showPf(l.axisShortPf)}/{showPf(l.axisLastPf)}
                     </td>
-                    {sim.exec && <td className="px-3 py-2">{l.block?.reason}{l.block?.coordination ? ` / ${l.block.coordination}` : ""}</td>}
+                    {sim.exec && <td className="px-3 py-2">{l.block?.reason}
+                      {l.block?.baseShortN ? ` · Base ≥${l.block.baseRequired} closes · ${l.block.baseValidationAdmissions} admissions` : ""}
+                      {l.block?.coordination ? ` / ${l.block.coordination}` : ""}</td>}
                   </tr>
                 ))}
               </tbody>

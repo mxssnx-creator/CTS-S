@@ -1,5 +1,5 @@
 import { closedMinuteHistory, nextScanBatch, syncScanQueue } from "./scan";
-import { liveEvidence, MAX_EVIDENCE_WINDOW, REPLAY_EVIDENCE } from "./evidence";
+import { BASE_SHORT_NS, EXEC_SHORT_N, liveEvidence, MAX_EVIDENCE_WINDOW, REPLAY_EVIDENCE } from "./evidence";
 import { DEFAULT_SETTINGS, clampSettings, venueCost } from "./settings";
 import { runSelfTests } from "./selftest";
 import {
@@ -167,6 +167,7 @@ interface Desk {
   closedNets: number[];
   completeCloseSamples: boolean;
   executionEvidence: Map<string, { ts: number; net: number }[]>;
+  executionEvidenceGcAt?: number;
   mids: Partial<Record<Base, number[]>>;
   rets: Partial<Record<Base, number[]>>;
   /** Closed and current 1-minute bars. The open minute is dropped before a pack read. */
@@ -318,7 +319,7 @@ function equityOf(d: Desk): number {
 }
 
 const EVIDENCE_MAX_AGE_MS = 14 * 86_400_000;
-const EVIDENCE_LIMIT = 2 * MAX_EVIDENCE_WINDOW;
+const EVIDENCE_LIMIT = 4 * MAX_EVIDENCE_WINDOW + BASE_SHORT_NS.at(-1)! + EXEC_SHORT_N;
 
 function executionKey(d: Desk, venue: VenueId, base: Base, side: Side, strategy: string) {
   const s = d.settings;
@@ -328,12 +329,17 @@ function executionKey(d: Desk, venue: VenueId, base: Base, side: Side, strategy:
     s.slipOfFees, s.leverage, s.maxPerTrade, s.gate, s.maxSlippage, s.maxSpreadBps]);
 }
 
+function stageLastOf(s: Settings) {
+  return { base: s.lastBaseN, main: s.lastMainN, real: s.lastRealN, exec: s.lastExecN };
+}
+
 function eligibleEvidence(d: Desk, key: string, now: number) {
   const rows = d.executionEvidence.get(key) ?? [];
   const recent = rows.filter(({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now);
-  return liveEvidence(recent.map(({ net }) => net), d.settings.minPf, {
-    history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
-  });
+  const nets = recent.map(({ net }) => net);
+  return BASE_SHORT_NS.some(short => liveEvidence(nets, d.settings.minPf, {
+    history: d.settings.evidenceHistory, short, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
+  }, stageLastOf(d.settings)));
 }
 
 function accrueEvidence(d: Desk, p: Pos, qty: number, price: number | null, final: boolean) {
@@ -354,14 +360,10 @@ function accrueEvidence(d: Desk, p: Pos, qty: number, price: number | null, fina
   const ts = Date.now();
   const prior = d.executionEvidence.get(evidence.key) ?? [];
   d.executionEvidence.set(evidence.key, [...prior, { ts, net: evidence.net }].slice(-EVIDENCE_LIMIT));
-  if (d.executionEvidence.size > 2_000) {
+  if (ts - (d.executionEvidenceGcAt ?? 0) >= 60_000) {
+    d.executionEvidenceGcAt = ts;
     for (const [key, rows] of d.executionEvidence) {
-      if ((rows.at(-1)?.ts ?? 0) < ts - EVIDENCE_MAX_AGE_MS) d.executionEvidence.delete(key);
-    }
-    while (d.executionEvidence.size > 2_000) {
-      const oldest = d.executionEvidence.keys().next().value;
-      if (oldest === undefined) break;
-      d.executionEvidence.delete(oldest);
+      if ((rows.at(-1)?.ts ?? 0) <= ts - EVIDENCE_MAX_AGE_MS) d.executionEvidence.delete(key);
     }
   }
 }
@@ -1724,6 +1726,8 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
       const sim = await runSimAsync({
         ...hist,
         entryPolicy: "evidence",
+        baseShortNs: BASE_SHORT_NS,
+        stageLast: stageLastOf(s),
         evidence: { ...REPLAY_EVIDENCE, history: s.evidenceHistory, last: s.evidenceLast, autoPf: s.autoPf === 1 },
         blockPauseBars: s.blockPauseBars,
         researchSignals: s.researchSignals === 1,

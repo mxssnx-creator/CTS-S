@@ -57,6 +57,10 @@ export interface Settings {
   lastN: number;
   evidenceHistory: number;
   evidenceLast: number;
+  lastBaseN: number;
+  lastMainN: number;
+  lastRealN: number;
+  lastExecN: number;
   execShortN: number;
   blockPauseBars: number;
   researchSignals: number;
@@ -246,6 +250,12 @@ export interface SimLane {
   block?: {
     qualified: boolean;
     reason: string;
+    baseShortN?: number;
+    baseRequired?: number;
+    baseValidationAdmissions?: number;
+    forwardBaseAdmissions?: number;
+    validationStageCounts?: { base: number; main: number; real: number };
+    forwardStageCounts?: { base: number; main: number; real: number };
     historyPf: number | null;
     recentPf: number | null;
     validationTrades: number;
@@ -256,7 +266,7 @@ export interface SimLane {
     stressValidationPf?: number;
     execValidationTrades?: number;
     execValidationPf?: number;
-    directionalEvidence?: { side: Side; samples: number; historyPf: number | null; recentPf: number | null }[];
+    directionalEvidence?: { side: Side; samples: number; ok?: boolean; shortPf?: number | null; historyPf: number | null; recentPf: number | null }[];
     entryRejects?: { invalid: number; stopCost: number; targetCost: number; stopCap: number };
     coordination?: "selected" | "lead-pf" | "family-already-selected" | "direction-overlap" | "partner-pf" | "lower-rank";
   };

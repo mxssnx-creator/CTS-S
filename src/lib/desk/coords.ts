@@ -2,7 +2,7 @@ import type { Side, VenueId } from "./types.ts";
 
 /** Position-count windows. Each stage is checked after the previous one, never as a nested window. */
 export const LONG_NS = [10, 20, 30, 40] as const;
-export const SHORT_NS = [4, 8, 12, 16, 20, 24, 28] as const;
+export const SHORT_NS = [6, 9, 12] as const;
 export const LAST_NS = [1, 2, 3, 4, 5] as const;
 export const DYN_RATIOS = [0.2, 0.3, 0.4, 0.5, 0.6] as const;
 
