@@ -1,5 +1,5 @@
-import { clearsNeutral, effectiveMinPf, pfBetween } from "./coords.ts";
-import { LIVE_EVIDENCE, evidencePrefix, type EvidenceRule } from "./evidence.ts";
+import { clearsNeutral, effectiveMinPf, profitFactorOf } from "./coords.ts";
+import { LIVE_EVIDENCE, evidencePrefix, evidenceWindowPf, type EvidenceRule } from "./evidence.ts";
 import { stageGrid, stageProgress, type Stage } from "./stage-tree.ts";
 
 export const AXIS_PREVIOUS = [0, 4, 6, 8, 10, 12] as const;
@@ -17,18 +17,19 @@ export function coordinateAxis<T extends { net: number }>(
     outcome: "positive" | "negative"; rows: T[] }>();
   for (const [i, row] of settledSet.entries()) for (const prev of previous) {
     if (i < prev) continue;
-    const parentPf = prev ? pfBetween(prefix.win, prefix.loss, i - prev, i) : null;
+    const parentPf = prev ? evidenceWindowPf(prefix, i - prev, i) : null;
     const floor = effectiveMinPf(rule.lastPf, prev, rule.autoPf ?? false, rule.autoMargin);
     const pause = Math.min(8, Math.max(0, Math.floor(paused(row))));
     for (let last = 0; last <= Math.min(4, i); last++) {
+      if (prefix.unknown[i] !== prefix.unknown[i - last]) continue;
       const net = prefix.win[i]! - prefix.win[i - last]! - (prefix.loss[i]! - prefix.loss[i - last]!);
       const outcome = net < 0 ? "negative" : "positive";
       for (let cont = 0; cont <= Math.min(8, Math.floor(active(row))); cont++) {
         const key = `${setKey}/axis:${prev}:${last}:${outcome}:${cont}:${pause}`;
         const lane = result.get(key);
         if (prev) {
-          const own = lane && lane.rows.length >= prev ? evidencePrefix(lane.rows.slice(-prev).map(item => item.net)) : null;
-          const pf = own ? pfBetween(own.win, own.loss, 0, prev) : parentPf;
+          const pf = lane && lane.rows.length >= prev ?
+            profitFactorOf(lane.rows.slice(-prev).map(item => item.net)) : parentPf;
           if (!clearsNeutral(pf, floor)) continue;
         }
         if (lane) lane.rows.push(row);
@@ -42,8 +43,7 @@ export function coordinateAxis<T extends { net: number }>(
 function measuredPf(nets: readonly number[]) {
   const sample = nets.slice(-BLOCK_WINDOW);
   if (sample.length < BLOCK_MIN_SAMPLES) return null;
-  const prefix = evidencePrefix(sample);
-  return pfBetween(prefix.win, prefix.loss, 0, sample.length);
+  return profitFactorOf(sample);
 }
 
 export function evaluateBlockCounts(
@@ -69,7 +69,6 @@ export function evaluateBlockCounts(
 
 export function liveStageEvidence(nets: number[], laneKey: string,
   windows: Pick<EvidenceRule, "history" | "last" | "autoPf">, minPf: number, grid = stageGrid()) {
-  if (!nets.every(Number.isFinite)) return [];
   const rule = { ...windows, minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
     lastPf: Math.max(LIVE_EVIDENCE.lastPf, minPf) };
   const current = { net: 0 };

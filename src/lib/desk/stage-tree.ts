@@ -1,5 +1,5 @@
-import { clearsNeutral, effectiveMinPf, pfBetween } from "./coords.ts";
-import { BASE_SHORT_NS, evidencePrefix, EXEC_SHORT_N, negativeLastAt, type EvidenceRule, type StageLast } from "./evidence.ts";
+import { clearsNeutral, effectiveMinPf } from "./coords.ts";
+import { BASE_SHORT_NS, evidencePrefix, evidenceWindowPf, EXEC_SHORT_N, negativeLastAt, type EvidenceRule, type StageLast } from "./evidence.ts";
 
 export const STAGES = ["base", "main", "real", "exec"] as const;
 export type Stage = typeof STAGES[number];
@@ -71,6 +71,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       const confirmations: number[] = [];
       let gains = 0;
       let losses = 0;
+      let unknown = 0;
       const confirm = stage === "exec" ? options.confirm ?? 0 : 0;
       const longFloor = effectiveMinPf(rule.minPf, l, rule.autoPf ?? false, rule.autoMargin);
       const shortFloor = effectiveMinPf(rule.lastPf, s, rule.autoPf ?? false, rule.autoMargin);
@@ -89,22 +90,25 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
         const shortEnd = i - n;
         const shortStart = shortEnd - s;
         const longStart = shortStart - l;
-        const longOk = l === 0 || (clearsNeutral(pfBetween(prefix.win, prefix.loss, longStart, shortStart), longFloor) &&
+        const longOk = l === 0 || (clearsNeutral(evidenceWindowPf(prefix, longStart, shortStart), longFloor) &&
           (stage !== "base" || (prefix.wins[shortStart]! - prefix.wins[longStart]! >= 2 &&
             prefix.losses[shortStart]! - prefix.losses[longStart]! >= 2)));
-        const shortOk = s === 0 || (clearsNeutral(pfBetween(prefix.win, prefix.loss, shortStart, shortEnd), shortFloor) &&
+        const shortOk = s === 0 || (clearsNeutral(evidenceWindowPf(prefix, shortStart, shortEnd), shortFloor) &&
           (stage !== "exec" || prefix.wins[shortEnd]! - prefix.wins[shortStart]! >= 2) &&
           (stage !== "base" || (prefix.wins[shortEnd]! - prefix.wins[shortStart]! >= 2 &&
             prefix.losses[shortEnd]! - prefix.losses[shortStart]! >= 1)));
         const core = longOk && shortOk && negativeLastAt(prefix, i, n, rule.lastPf, rule.autoPf, rule.autoMargin);
         if (core) {
-          if (!confirm || (confirmations.length >= confirm && gains > 0 && gains >= confirmFloor * losses)) rows.push(row);
+          if (!confirm || (confirmations.length >= confirm && unknown === 0 && gains > 0 && gains >= confirmFloor * losses)) rows.push(row);
           else if (included && confirmations.length < confirm) { insufficient[stage]++; pending.push(row); }
           else if (included) rejected.push(row);
           if (confirm) {
             const older = confirmations.length >= confirm ? confirmations[confirmations.length - confirm]! : 0;
-            gains += Math.max(0, row.net) - Math.max(0, older);
-            losses += Math.max(0, -row.net) - Math.max(0, -older);
+            unknown += Number(!Number.isFinite(row.net)) - Number(!Number.isFinite(older));
+            const add = Number.isFinite(row.net) ? row.net : 0;
+            const remove = Number.isFinite(older) ? older : 0;
+            gains += Math.max(0, add) - Math.max(0, remove);
+            losses += Math.max(0, -add) - Math.max(0, -remove);
             confirmations.push(row.net);
           }
         } else if (stage === "exec" && included) rejected.push(row);

@@ -290,3 +290,16 @@ test("Exec Short uses ten closes before its separate negative Last window", asyn
   } });
   assert.deepEqual(exec, [999]);
 });
+
+test("stage lineage retains unknown positions and resumes once the exact decision window clears", async () => {
+  const { stageGrid, stageProgress } = await import("./stage-tree.ts");
+  const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
+  const last = { base: 0, main: 0, real: 0, exec: 0 };
+  const grid = stageGrid([0], [0], last);
+  const rows = [NaN, ...Array.from({ length: 11 }, (_, i) => i % 2 ? -1 : 3)].map((net, index) => ({ net, index }));
+  const exec: number[] = [];
+  stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
+    if (lane.stage === "exec") exec.push(...lane.rows.map(row => row.index));
+  } });
+  assert.deepEqual(exec, [11]);
+});

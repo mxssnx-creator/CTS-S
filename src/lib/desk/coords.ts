@@ -61,6 +61,7 @@ export function profitFactorOf(nets: number[]): number | null {
   let win = 0;
   let loss = 0;
   for (const n of nets) {
+    if (!Number.isFinite(n)) return null;
     if (n > 0) win += n;
     else if (n < 0) loss -= n;
   }

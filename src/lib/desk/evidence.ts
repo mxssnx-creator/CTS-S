@@ -1,4 +1,4 @@
-import { clearsNeutral, effectiveMinPf, pfBetween, prefixOf } from "./coords.ts";
+import { clearsNeutral, effectiveMinPf, pfBetween } from "./coords.ts";
 
 export interface StageLast {
   base: number;
@@ -12,7 +12,7 @@ export const DISABLED_STAGE_LAST: StageLast = { base: 0, main: 0, real: 0, exec:
 export function negativeLastAt(prefix: EvidencePrefix, count: number, last: number, floor: number,
   autoPf = false, autoMargin?: number) {
   if (last === 0) return true;
-  const inversePf = pfBetween(prefix.loss, prefix.win, count - last, count);
+  const inversePf = evidenceWindowPf(prefix, count - last, count, true);
   return clearsNeutral(inversePf, effectiveMinPf(floor, last, autoPf, autoMargin));
 }
 
@@ -46,17 +46,29 @@ export interface EvidencePrefix {
   loss: number[];
   wins: number[];
   losses: number[];
+  unknown: number[];
 }
 
 export function evidencePrefix(nets: number[]): EvidencePrefix {
-  const sums = prefixOf(nets);
+  const win = [0];
+  const loss = [0];
   const wins = [0];
   const losses = [0];
+  const unknown = [0];
   for (const net of nets) {
-    wins.push(wins.at(-1)! + Number(net > 0));
-    losses.push(losses.at(-1)! + Number(net < 0));
+    const known = Number.isFinite(net);
+    win.push(win.at(-1)! + (known && net > 0 ? net : 0));
+    loss.push(loss.at(-1)! + (known && net < 0 ? -net : 0));
+    wins.push(wins.at(-1)! + Number(known && net > 0));
+    losses.push(losses.at(-1)! + Number(known && net < 0));
+    unknown.push(unknown.at(-1)! + Number(!known));
   }
-  return { ...sums, wins, losses };
+  return { win, loss, wins, losses, unknown };
+}
+
+export function evidenceWindowPf(prefix: EvidencePrefix, start: number, end: number, inverse = false) {
+  if (prefix.unknown[end] !== prefix.unknown[start]) return null;
+  return inverse ? pfBetween(prefix.loss, prefix.win, start, end) : pfBetween(prefix.win, prefix.loss, start, end);
 }
 
 export function evidenceAt(prefix: EvidencePrefix, count: number, rule: EvidenceRule) {
@@ -64,9 +76,9 @@ export function evidenceAt(prefix: EvidencePrefix, count: number, rule: Evidence
   const shortN = rule.short ?? 0;
   const olderEnd = recent - shortN;
   const start = olderEnd - rule.history;
-  const historyPf = pfBetween(prefix.win, prefix.loss, start, olderEnd);
-  const recentPf = pfBetween(prefix.win, prefix.loss, recent, count);
-  const shortPf = shortN ? pfBetween(prefix.win, prefix.loss, olderEnd, recent) : null;
+  const historyPf = evidenceWindowPf(prefix, start, olderEnd);
+  const recentPf = evidenceWindowPf(prefix, recent, count);
+  const shortPf = shortN ? evidenceWindowPf(prefix, olderEnd, recent) : null;
   const mixed = start >= 0 && count < prefix.wins.length &&
     prefix.wins[olderEnd]! - prefix.wins[start]! >= 2 &&
     prefix.losses[olderEnd]! - prefix.losses[start]! >= 2 &&
@@ -86,7 +98,8 @@ export function positiveExecAt(prefix: EvidencePrefix, count: number, floor: num
   autoPf: boolean, autoMargin?: number) {
   const start = count - EXEC_SHORT_N;
   if (start < 0 || count >= prefix.win.length) return { ok: false, reason: "insufficient", pf: null };
-  const pf = pfBetween(prefix.win, prefix.loss, start, count);
+  if (prefix.unknown[count] !== prefix.unknown[start]) return { ok: false, reason: "unknown", pf: null };
+  const pf = evidenceWindowPf(prefix, start, count);
   const passed = prefix.wins[count]! - prefix.wins[start]! >= 2 &&
     clearsNeutral(pf, effectiveMinPf(floor, EXEC_SHORT_N, autoPf, autoMargin));
   return { ok: passed, reason: passed ? "passed" : "min-pf", pf };
