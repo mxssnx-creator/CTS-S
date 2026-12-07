@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { efficiencyRatio, indicationFromMids, macdLines, packSideFromBars, parabolicSar, resampleCandles, wilderRsi } from "./indications.ts";
+import { directionalMovement, efficiencyRatio, indicationFromMids, macdLines, packSideFromBars, parabolicSar, resampleCandles, wilderRsi } from "./indications.ts";
 
 test("RSI rises on a one-way tape and does not read the future", () => {
   const up = Array.from({ length: 40 }, (_, i) => 100 + i);
@@ -62,4 +62,22 @@ test("the minute pack agrees across closed frames and ignores a future bar", () 
   const crashed = bars.map((bar) => ({ ...bar }));
   crashed[crashed.length - 1] = { ...crashed[crashed.length - 1]!, c: 1, l: 1, h: crashed[crashed.length - 1]!.h };
   assert.equal(packSideFromBars(bars.slice(0, -1))?.side, packSideFromBars(crashed.slice(0, -1))?.side);
+});
+
+
+test("Wilder ADX warms through two windows and keeps direction separate from strength", () => {
+  const close = Array.from({ length: 60 }, (_, i) => 100 + i);
+  const highs = close.map(n => n + 1);
+  const lows = close.map(n => n - 1);
+  const up = directionalMovement(highs, lows, close);
+  const down = directionalMovement(highs.map(n => 300 - n + 2), lows.map(n => 300 - n - 2), close.map(n => 300 - n));
+  assert(Number.isNaN(up.adx[26]));
+  assert.equal(up.adx[27], 100);
+  assert.equal(up.direction[27], 1);
+  assert.equal(down.adx[27], 100);
+  assert.equal(down.direction[27], -1);
+  const flat = directionalMovement(close.map(() => 101), close.map(() => 99), close.map(() => 100));
+  assert.equal(flat.adx[27], 0);
+  assert.equal(flat.direction[27], 0);
+  assert.deepEqual(directionalMovement(highs.slice(0, 40), lows.slice(0, 40), close.slice(0, 40)).adx, up.adx.slice(0, 40));
 });

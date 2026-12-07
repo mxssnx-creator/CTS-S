@@ -1,5 +1,5 @@
-import { NEW_SIGNALS, researchDirection, type Experiment } from "./research-indications.ts";
-import { evidenceAt, evidencePrefix, EXEC_SHORT_N, positiveExecAt, REPLAY_EVIDENCE, type EvidenceRule } from "./evidence.ts";
+import { NEW_SIGNALS, RANGE_SIGNALS, researchDirection, type Experiment } from "./research-indications.ts";
+import { evidenceAt, evidencePrefix, EXEC_SHORT_N, positiveExecAt, REPLAY_EVIDENCE, REPLAY_MAX_STOP_RATE, type EvidenceRule } from "./evidence.ts";
 import type { ExecReplay, SimFill, SimGate, SimHour, SimLane, SimReport, SimStage, SimStats, Side } from "./types.ts";
 import {
   AXIS_VOLUME,
@@ -18,7 +18,7 @@ import {
   trailStop,
   type TrailMode,
 } from "./coords.ts";
-import { efficiencyRatio, macdLines, MTF_MINUTES, parabolicSar, resampleCandles, wilderRsi } from "./indications.ts";
+import { directionalMovement, efficiencyRatio, macdLines, MTF_MINUTES, parabolicSar, resampleCandles, wilderRsi } from "./indications.ts";
 
 export interface Candle {
   t: number;
@@ -71,10 +71,12 @@ export interface SimInput extends ReplayRisk {
   entryPolicy?: "windows" | "validated" | "evidence";
   evidence?: EvidenceRule;
   researchSignals?: boolean;
+  researchPositions?: boolean;
 }
 
 type TypeId = Experiment | "mom" | "rev" | "brk" | "pull" | "xsec" | "arb" | "sqz" | "rel" | "stretch" | "rsi" | "sar" | "eff" | "retest" | "macd" | "reclaim" | "rsifade";
 type SideMode = "both" | "long" | "short";
+type ReplayTrail = TrailMode | "chandelier" | "breakeven";
 
 interface Config {
   id: string;
@@ -84,7 +86,7 @@ interface Config {
   stopAtr: number;
   tpAtr: number;
   hold: number;
-  trail: TrailMode;
+  trail: ReplayTrail;
   dynRatio: number;
   /** RSI band, SAR step in hundredths (100+step = flip only), or efficiency floor. */
   param: number;
@@ -117,6 +119,7 @@ interface Market {
   macd: number[][];
   macdSig: number[][];
   btc: number;
+  dmi?: (ReturnType<typeof directionalMovement> | undefined)[];
 }
 
 interface ClosedTrade {
@@ -447,24 +450,31 @@ function isPack(type: TypeId): boolean {
   return PACK.includes(type);
 }
 
-function configs(volumeScale: number, dynDefault: number, packOnly = false, research = false): Config[] {
+function configs(volumeScale: number, dynDefault: number, packOnly = false, research = false,
+  researchPositions = false): Config[] {
   const trails: { trail: TrailMode; dynRatio: number }[] = [
     { trail: "off", dynRatio: 0 },
     { trail: "fixed", dynRatio: 0 },
     { trail: "dyn", dynRatio: dynDefault },
   ];
   const out: Config[] = [];
+  const ids = new Set<string>();
   const push = (cfg: Omit<Config, "id" | "volumeRatio" | "param" | "pack"> & { param?: number; pack?: boolean }) => {
-    const trailBit = cfg.trail === "off" ? "" : cfg.trail === "fixed" ? "-fix" : `-dyn${cfg.dynRatio}`;
+    const trailBit = cfg.trail === "off" ? "" : cfg.trail === "fixed" ? "-fix" :
+      cfg.trail === "dyn" ? `-dyn${cfg.dynRatio}` :
+      cfg.trail === "chandelier" ? `-atr${cfg.dynRatio}` : "-breakeven";
     const param = cfg.param ?? 0;
     const paramBit =
       cfg.type === "sar" ? (param >= 100 ? `-flip${param - 100}` : `-af${param}`) : cfg.type === "rsi" ? `-b${param}` : cfg.type === "eff" ? `-e${param}` : "";
+    const id = `${cfg.type}-L${cfg.lookback}-${cfg.side}-s${cfg.stopAtr}-t${cfg.tpAtr}-h${cfg.hold}${paramBit}${trailBit}`;
+    if (ids.has(id)) return;
+    ids.add(id);
     out.push({
       ...cfg,
       param,
       pack: cfg.pack ?? false,
       volumeRatio: (TYPE_VOLUME[cfg.type] ?? 0.1) * volumeScale,
-      id: `${cfg.type}-L${cfg.lookback}-${cfg.side}-s${cfg.stopAtr}-t${cfg.tpAtr}-h${cfg.hold}${paramBit}${trailBit}`,
+      id,
     });
   };
   if (!packOnly) {
@@ -498,6 +508,21 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
           for (const profile of PROFILES) {
             for (const trail of trails) push({ type, lookback, side, ...profile, ...trail });
           }
+        }
+      }
+    }
+  }
+  if (researchPositions && !packOnly) {
+    const sweepTrails: { trail: ReplayTrail; dynRatio: number }[] = [
+      { trail: "off", dynRatio: 0 }, { trail: "fixed", dynRatio: 0 },
+      ...[0.25, 0.4, 0.55].map(dynRatio => ({ trail: "dyn" as const, dynRatio })),
+      { trail: "chandelier", dynRatio: 2.5 }, { trail: "breakeven", dynRatio: 0 },
+    ];
+    for (const type of ["sqz", "rel", "rev", "channel", "fibonacci", "trend-combo", ...RANGE_SIGNALS] as const) {
+      for (const lookback of LOOKBACKS) for (const side of ["long", "short"] as const) {
+        const hold = lookback === 8 ? 6 : lookback === 16 ? 12 : 18;
+        for (const stopAtr of [1.2, 1.8, 2.4]) for (const tpAtr of [2.2, 3.2, 4.6]) {
+          for (const trailing of sweepTrails) push({ type, lookback, side, hold, stopAtr, tpAtr, ...trailing });
         }
       }
     }
@@ -551,6 +576,7 @@ function signalAt(m: Market, cfg: Config, i: number): Sig | null {
   if (!finite(btcRet)) return null;
   const med = m.basketAtr[i];
 
+  const experimental = (NEW_SIGNALS as readonly string[]).includes(cfg.type);
   const one = (b: number): { side: Side; score: number } | null => {
     const r = rets[b]?.[i];
     const atr = m.atr[b]?.[i - 1];
@@ -566,8 +592,16 @@ function signalAt(m: Market, cfg: Config, i: number): Sig | null {
     const down = ef < es;
     const range = Math.abs(ef - es) / px < 0.6 * atrPct;
     let side: Side | null = null;
-    if ((NEW_SIGNALS as readonly string[]).includes(cfg.type)) {
-      side = researchDirection(cfg.type as Experiment, lb, m.close[b]!, m.high[b]!, m.low[b]!, i, atr, ef, es);
+    if (experimental) {
+      const needsDmi = cfg.type === "adx-breakout" || cfg.type === "sar-adx-flip";
+      const dmi = needsDmi ? (m.dmi ??= [])[b] ??= directionalMovement(m.high[b]!, m.low[b]!, m.close[b]!) : undefined;
+      const beta = cfg.type === "beta-fade" ? m.beta[lb]?.[b]?.[i - 1] : undefined;
+      const benchmark = cfg.type === "beta-fade" ? rets[m.btc]?.[i] : undefined;
+      side = researchDirection(cfg.type as Experiment, lb, m.close[b]!, m.high[b]!, m.low[b]!, i, atr, ef, es, {
+        adx: dmi?.adx[i - 1], di: dmi?.direction[i - 1], rsi: m.rsi[8]?.[b]?.[i - 1],
+        priorRsi: m.rsi[8]?.[b]?.[i - 2], sar: m.sarDir[2]?.[b]?.[i - 1], priorSar: m.sarDir[2]?.[b]?.[i - 2],
+        residual: finite(beta) && finite(benchmark) ? r - beta * benchmark : undefined,
+      });
     } else if (cfg.type === "mom") {
       const th = Math.max(0.0012, 0.85 * atrPct * Math.sqrt(lb / 8));
       if (!finite(rh) || Math.sign(r) !== Math.sign(rh) || rh === 0) return null;
@@ -823,6 +857,22 @@ function* walkLane(
     signals = new Array<Sig | null | undefined>(m.t.length);
     m.signals.set(signalKey, signals);
   }
+  function updateTrail(current: NonNullable<typeof pos>, bar: number) {
+    if (cfg.trail === "off") return;
+    let next: number;
+    const sign = current.side === "long" ? 1 : -1;
+    if (cfg.trail === "chandelier") {
+      const distance = m.atr[current.base]?.[bar];
+      if (!finite(distance) || !(distance > 0)) return;
+      next = current.peak - sign * cfg.dynRatio * distance;
+    } else if (cfg.trail === "breakeven") {
+      if (sign * (current.peak - current.entry) < current.baseDist) return;
+      next = current.entry * (1 + sign * costRate);
+    } else {
+      next = trailStop(current.side, current.entry, current.peak, current.baseDist, cfg.trail, cfg.dynRatio);
+    }
+    current.stop = tightenStop(current.side, current.stop, next);
+  }
   const closeAt = (i: number, price: number, reason: string) => {
     if (!pos) return;
     const move = pos.side === "long" ? (price - pos.entry) / pos.entry : (pos.entry - price) / pos.entry;
@@ -852,10 +902,7 @@ function* walkLane(
       else {
         const peak = pos.side === "long" ? Math.max(pos.peak, high) : Math.min(pos.peak, low);
         pos.peak = peak;
-        if (cfg.trail !== "off") {
-          const next = trailStop(pos.side, pos.entry, peak, pos.baseDist, cfg.trail, cfg.dynRatio);
-          pos.stop = tightenStop(pos.side, pos.stop, next);
-        }
+        updateTrail(pos, i);
         if (pos && (i - pos.bar + 1 >= pos.hold || i === last)) closeAt(i, m.close[pos.base]![i]!, i === last ? "mark" : "time");
       }
       // The next open is the first entry price available after an intrabar exit.
@@ -899,10 +946,7 @@ function* walkLane(
     };
     const hit = barExit(sig.side, entry, m.high[sig.base]![i]!, m.low[sig.base]![i]!, stop, tp);
     if (hit) closeAt(i, hit.price, hit.reason);
-    else if (cfg.trail !== "off") {
-      const next = trailStop(sig.side, entry, pos.peak, dist, cfg.trail, cfg.dynRatio);
-      pos.stop = tightenStop(sig.side, stop, next);
-    }
+    else updateTrail(pos, i);
   }
   return summarizeLane(cfg, trades);
 }
@@ -1682,7 +1726,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const shortGrid = uniqNums([...SHORT_GRID, shortN]);
   const lastGrid = uniqNums([...LAST_GRID, lastN]);
   const posGrid = uniqNums(input.posNeeds ?? POS_GRID.filter((quorum) => quorum >= posNeed0));
-  const all = configs(volumeScale, dynDefault, false, input.researchSignals);
+  const all = configs(volumeScale, dynDefault, false, input.researchSignals, input.researchPositions);
   const reject: Rejections = { thin: 0, pnl: 0, recent: 0, hours: 0, spike: 0, shut: 0 };
   const configuredEvidence = input.evidence ?? REPLAY_EVIDENCE;
   const evidenceRule = input.entryPolicy === "evidence" ? {
@@ -1690,13 +1734,14 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     minPf: Math.max(minPf0, configuredEvidence.minPf),
     lastPf: Math.max(minPf0, configuredEvidence.lastPf),
   } : null;
+  const risk = evidenceRule && input.maxStopRate === undefined ? { ...input, maxStopRate: REPLAY_MAX_STOP_RATE } : input;
   const coordinationFloor = (floor: number, n: number) =>
     effectiveMinPf(Math.max(minPf0, floor), n, evidenceRule?.autoPf ?? false, evidenceRule?.autoMargin);
   const lanes: LaneBook[] = [];
   const paused = new Map<number, Generator<LaneBook, LaneBook>>();
   for (const [index, cfg] of all.entries()) {
     if (evidenceRule) {
-      const walk = walkLane(m, cfg, costRate, notional, minDistMult, input, undefined, preEnd);
+      const walk = walkLane(m, cfg, costRate, notional, minDistMult, risk, undefined, preEnd);
       lanes.push(walk.next().value);
       paused.set(index, walk);
     } else {
@@ -1824,6 +1869,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         }
         const status = block.get(index)!;
         status.forwardSignals = candidate.evidenceRows.length;
+        if (input.keepAll) status.exec = statsOf(candidate.evidenceRows, equity0);
         status.forwardEvaluated = true;
       }
       yield;
@@ -2113,7 +2159,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
       : `Windows are disjoint: long, then short, then last. Neutral profit factor is ${NEUTRAL_PF.toFixed(2)} (wins equal losses). A block at 1.00 is not a pass. The last block may sit under the full minimum, but not under ${lastFloor(minPf0).toFixed(2)}. The recent half of validation has to clear ${Math.max(minPf0, 1.35).toFixed(2)}, and the gated slice has to clear ${Math.max(minPf0, 1.25).toFixed(2)}. Among lanes that already clear that bar, more orders rank above a hotter book with only a few closes. A print hotter than 2.2 loses rank. Forward entries still have to pass the same blocks. Chosen L${gate?.longN ?? longN} / S${gate?.shortN ?? shortN} / N${gate?.lastN ?? lastN} / pos ${gate?.posNeed ?? posNeed0}.`,
     `Profit factor and order count share one score. The PF:orders ratio is ${ratio} (1–10, default 4). The score uses the worse of validation, the recent half, and the gated slice, and it caps the factor at 1.8 so a blow-off cannot outrank a busy book that is already well above 1. Axis volume is ${axisVol.toFixed(2)} and keeps at least 68% of a two-sleeve book. Signal families stay smaller.`,
     mtfNote,
-    `Round-trip cost is ${(costRate * 100).toFixed(3)}% with slippage at ${(slipOfFees * 100).toFixed(0)}% of those fees. Stop and target must clear ${minDistMult}× that cost. Stops above ${((input.maxStopRate ?? 0.05) * 100).toFixed(2)}% of entry are skipped. Trailing updates apply to the next candle. If a bar hits both, the stop is the fill. The indication pack may lift a stop to that floor so a 1-minute bar is still allowed to trade.`,
+    `Round-trip cost is ${(costRate * 100).toFixed(3)}% with slippage at ${(slipOfFees * 100).toFixed(0)}% of those fees. Stop and target must clear ${minDistMult}× that cost. Stops above ${((risk.maxStopRate ?? 0.05) * 100).toFixed(2)}% of entry are skipped. Trailing updates apply to the next candle. If a bar hits both, the stop is the fill. The indication pack may lift a stop to that floor so a 1-minute bar is still allowed to trade.`,
     evidenceRule
       ? `Execution evidence uses ${evidenceRule.history} older and ${evidenceRule.last} recent completed trades at PF ${evidenceRule.minPf} and ${evidenceRule.lastPf}. Selected lanes require four gated validation closes. The position quorum is ${posNeed0} of four. ${fitNote}`
       : best?.validated

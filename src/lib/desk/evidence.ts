@@ -10,6 +10,7 @@ export interface EvidenceRule {
 }
 
 export const EXEC_SHORT_N = 10;
+export const REPLAY_MAX_STOP_RATE = 0.03;
 export const DEFAULT_PREHISTORY_DAYS = 28;
 export const EVIDENCE_WINDOWS = { history: 16, last: 12 } as const;
 export const MAX_EVIDENCE_WINDOW = 60;

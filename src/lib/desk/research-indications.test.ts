@@ -30,3 +30,16 @@ test('swing reclaim requires a breached range and a reclaim on the closed bar', 
   low[6] = 100;
   assert.equal(researchDirection('swing-reclaim', 4, close, high, low, 7, 1, 101, 100), null);
 });
+
+
+test('ADX strength, RSI resets, and SAR flips require their separate directional evidence', () => {
+  const close = [99, 99.2, 99.4, 99.6, 99.8, 100, 100.2, 100.4, 100.6, 100.8, 102];
+  const highs = close.map(x => x + .3);
+  const lows = close.map(x => x - .3);
+  assert.equal(researchDirection('adx-breakout', 8, close, highs, lows, 11, 1, 101, 100, {adx: 25, di: 1}), 'long');
+  assert.equal(researchDirection('adx-breakout', 8, close, highs, lows, 11, 1, 101, 100, {adx: NaN, di: 1}), null);
+  assert.equal(researchDirection('rsi-trend-reset', 8, close, highs, lows, 11, 1, 101, 100, {rsi: 46, priorRsi: 42}), 'long');
+  assert.equal(researchDirection('rsi-trend-reset', 8, close, highs, lows, 11, 1, 101, 100, {rsi: 46, priorRsi: 45}), null);
+  assert.equal(researchDirection('sar-adx-flip', 8, close, highs, lows, 11, 1, 101, 100, {adx: 24, di: 1, sar: 1, priorSar: -1}), 'long');
+  assert.equal(researchDirection('sar-adx-flip', 8, close, highs, lows, 11, 1, 101, 100, {adx: 24, di: -1, sar: 1, priorSar: -1}), null);
+});
