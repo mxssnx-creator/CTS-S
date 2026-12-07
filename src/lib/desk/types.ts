@@ -232,6 +232,27 @@ export interface SimStats {
   maxDd: number;
 }
 
+export interface AxisStageStats {
+  prev: number;
+  side: Side;
+  mainThin: number;
+  realThin: number;
+  execThin: number;
+  confirmThin: number;
+  main: number;
+  real: number;
+  exec: number;
+  pf: number;
+  reason: string;
+}
+
+export interface BlockCountStats {
+  count: number;
+  qualified: number;
+  insufficient: number;
+  belowPf: number;
+}
+
 export interface SimLane {
   id: string;
   type: string;
@@ -254,6 +275,15 @@ export interface SimLane {
     baseRequired?: number;
     baseValidationAdmissions?: number;
     forwardBaseAdmissions?: number;
+    axisValidation?: AxisStageStats[];
+    axisForward?: AxisStageStats[];
+    blockValidation?: BlockCountStats[];
+    blockForward?: BlockCountStats[];
+    blockRelations?: { market: string; side: Side; rows: {
+      key: string; count: number; state: string; source: string; samples: number; ownSamples: number;
+      pf: number | null; minPf: number; configuredFloor: number;
+    }[] }[];
+    samples?: { baseThin: number; fit: number; validation: number; recent: number; rawRequired: number; holdoutRequired: number };
     validationStageCounts?: { base: number; main: number; real: number };
     forwardStageCounts?: { base: number; main: number; real: number };
     historyPf: number | null;
