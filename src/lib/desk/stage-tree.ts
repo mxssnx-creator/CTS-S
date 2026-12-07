@@ -1,0 +1,126 @@
+import { clearsNeutral, effectiveMinPf } from "./coords.ts";
+import { BASE_SHORT_NS, evidencePrefix, evidenceWindowPf, EXEC_SHORT_N, negativeLastAt, type EvidenceRule, type StageLast } from "./evidence.ts";
+
+export const STAGES = ["base", "main", "real", "exec"] as const;
+export type Stage = typeof STAGES[number];
+export const NEGATIVE_LAST_NS = [0, 1, 2, 3, 4, 5] as const;
+export const BASE_LONG_NS = [10, 20, 30, 40, 50, 60] as const;
+
+export interface StageWindows { long: readonly number[]; short: readonly number[]; last: readonly number[] }
+export type StageGrid = Record<Stage, StageWindows>;
+export interface StageWindow { long: number; short: number; last: number }
+export interface StageLane<T> {
+  key: string;
+  parentKey: string;
+  stage: Stage;
+  window: StageWindow;
+  rows: T[];
+  input: readonly T[];
+  pending: readonly T[];
+  rejected: readonly T[];
+}
+
+export function stageGrid(baseShort: readonly number[] = BASE_SHORT_NS, baseLong: readonly number[] = BASE_LONG_NS,
+  last?: StageLast): StageGrid {
+  const values = (stage: Stage) => last ? [last[stage]] : NEGATIVE_LAST_NS;
+  return {
+    base: { long: baseLong, short: baseShort, last: values("base") },
+    main: { long: [0], short: [0], last: values("main") },
+    real: { long: [0], short: [0], last: values("real") },
+    exec: { long: [0], short: [EXEC_SHORT_N], last: values("exec") },
+  };
+}
+
+export function checkStageGrid(grid: StageGrid) {
+  for (const stage of STAGES) {
+    for (const dimension of ["long", "short", "last"] as const) {
+      const values = grid[stage][dimension];
+      const max = dimension === "last" ? 5 : 60;
+      if (!values.length || values.length !== new Set(values).size ||
+        values.some(n => !Number.isInteger(n) || n < 0 || n > max)) {
+        throw new Error(`Invalid ${stage} ${dimension} sample range.`);
+      }
+    }
+  }
+}
+
+export function stageProgress<T extends { net: number }>(source: readonly T[], root: string, rule: EvidenceRule, grid: StageGrid, options: {
+  allowBase?: (index: number) => boolean;
+  include: (row: T) => boolean;
+  visit: (lane: StageLane<T>) => void;
+  confirm?: number;
+  candidate?: T;
+}) {
+  const evaluated = { base: 0, main: 0, real: 0, exec: 0 };
+  const reached = { base: 0, main: 0, real: 0, exec: 0 };
+  const insufficient = { base: 0, main: 0, real: 0, exec: 0 };
+  // Each parent is walked once per configured policy. Its branches retain row
+  // references, and a branch with no admissions never creates descendants.
+  function visit(parent: readonly T[], parentKey: string, depth: number) {
+    const stage = STAGES[depth]!;
+    if (parent.length === 0) return;
+    const prefix = evidencePrefix(parent.map(row => row.net));
+    const { long, short, last } = grid[stage];
+    for (const l of long) for (const s of short) for (const n of last) {
+      const required = l + s + n;
+      evaluated[stage]++;
+      const key = `${parentKey}/${stage}:${l}:${s}:${n}`;
+      const rows: T[] = [];
+      const pending: T[] = [];
+      const rejected: T[] = [];
+      const confirmations: number[] = [];
+      let gains = 0;
+      let losses = 0;
+      let unknown = 0;
+      const confirm = stage === "exec" ? options.confirm ?? 0 : 0;
+      const longFloor = effectiveMinPf(rule.minPf, l, rule.autoPf ?? false, rule.autoMargin);
+      const shortFloor = effectiveMinPf(rule.lastPf, s, rule.autoPf ?? false, rule.autoMargin);
+      const confirmFloor = effectiveMinPf(rule.lastPf, confirm, rule.autoPf ?? false, rule.autoMargin);
+      for (let i = 0; i < parent.length; i++) {
+        const row = parent[i]!;
+        if (depth === 0 && options.allowBase && !options.allowBase(i)) continue;
+        const included = options.include(row);
+        if (i < required) {
+          if (included) {
+            insufficient[stage]++;
+            if (stage === "exec") pending.push(row);
+          }
+          continue;
+        }
+        const shortEnd = i - n;
+        const shortStart = shortEnd - s;
+        const longStart = shortStart - l;
+        const longOk = l === 0 || (clearsNeutral(evidenceWindowPf(prefix, longStart, shortStart), longFloor) &&
+          (stage !== "base" || (prefix.wins[shortStart]! - prefix.wins[longStart]! >= 2 &&
+            prefix.losses[shortStart]! - prefix.losses[longStart]! >= 2)));
+        const shortOk = s === 0 || (clearsNeutral(evidenceWindowPf(prefix, shortStart, shortEnd), shortFloor) &&
+          (stage !== "exec" || prefix.wins[shortEnd]! - prefix.wins[shortStart]! >= 2) &&
+          (stage !== "base" || (prefix.wins[shortEnd]! - prefix.wins[shortStart]! >= 2 &&
+            prefix.losses[shortEnd]! - prefix.losses[shortStart]! >= 1)));
+        const core = longOk && shortOk && negativeLastAt(prefix, i, n, rule.lastPf, rule.autoPf, rule.autoMargin);
+        if (core) {
+          if (!confirm || (confirmations.length >= confirm && unknown === 0 && gains > 0 && gains >= confirmFloor * losses)) rows.push(row);
+          else if (included && confirmations.length < confirm) { insufficient[stage]++; pending.push(row); }
+          else if (included) rejected.push(row);
+          if (confirm) {
+            const older = confirmations.length >= confirm ? confirmations[confirmations.length - confirm]! : 0;
+            unknown += Number(!Number.isFinite(row.net)) - Number(!Number.isFinite(older));
+            const add = Number.isFinite(row.net) ? row.net : 0;
+            const remove = Number.isFinite(older) ? older : 0;
+            gains += Math.max(0, add) - Math.max(0, remove);
+            losses += Math.max(0, -add) - Math.max(0, -remove);
+            confirmations.push(row.net);
+          }
+        } else if (stage === "exec" && included) rejected.push(row);
+      }
+      if (rows.length) reached[stage]++;
+      if (rows.length || stage === "exec") options.visit({ key, parentKey, stage, window: { long: l, short: s, last: n },
+        rows, input: parent, pending, rejected });
+      if (rows.length && stage !== "exec" && (!options.candidate || rows.at(-1) === options.candidate)) {
+        visit(rows, key, depth + 1);
+      }
+    }
+  }
+  visit(source, root, 0);
+  return { evaluated, reached, insufficient };
+}

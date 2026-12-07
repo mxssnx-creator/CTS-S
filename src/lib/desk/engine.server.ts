@@ -1,6 +1,7 @@
-import { liveAxisEvidence } from "./progression";
+import { liveStageEvidence } from "./progression";
+import { BASE_LONG_NS, stageGrid } from "./stage-tree";
 import { closedMinuteHistory, nextScanBatch, syncScanQueue } from "./scan";
-import { BASE_SHORT_NS, EXEC_SHORT_N, MAX_EVIDENCE_WINDOW, REPLAY_EVIDENCE } from "./evidence";
+import { BASE_SHORT_NS, REPLAY_EVIDENCE } from "./evidence";
 import { DEFAULT_SETTINGS, clampSettings, venueCost } from "./settings";
 import { runSelfTests } from "./selftest";
 import {
@@ -316,7 +317,7 @@ function equityOf(d: Desk): number {
 }
 
 const EVIDENCE_MAX_AGE_MS = 14 * 86_400_000;
-const EVIDENCE_LIMIT = 4 * MAX_EVIDENCE_WINDOW + BASE_SHORT_NS.at(-1)! + EXEC_SHORT_N;
+const EVIDENCE_LIMIT = 600;
 
 function executionKey(d: Desk, venue: VenueId, base: Base, side: Side, strategy: string) {
   const s = d.settings;
@@ -326,8 +327,14 @@ function executionKey(d: Desk, venue: VenueId, base: Base, side: Side, strategy:
     s.slipOfFees, s.leverage, s.maxPerTrade, s.gate, s.maxSlippage, s.maxSpreadBps]);
 }
 
-function stageLastOf(s: Settings) {
-  return { base: s.lastBaseN, main: s.lastMainN, real: s.lastRealN, exec: s.lastExecN };
+function stageGridOf(s: Settings) {
+  const grid = stageGrid(BASE_SHORT_NS, BASE_LONG_NS);
+  if (s.stageMainShort) grid.main.short = [0, s.stageMainShort];
+  if (s.stageRealShort) grid.real.short = [0, s.stageRealShort];
+  if (s.stageMainLong) grid.main.long = [0, s.stageMainLong];
+  if (s.stageRealLong) grid.real.long = [0, s.stageRealLong];
+  if (s.stageExecLong) grid.exec.long = [0, s.stageExecLong];
+  return grid;
 }
 
 function exactNets(d: Desk, key: string, now: number) {
@@ -335,14 +342,14 @@ function exactNets(d: Desk, key: string, now: number) {
     .filter(({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now).map(({ net }) => net);
 }
 
-function axisEvidenceOf(d: Desk, key: string, now: number) {
-  return liveAxisEvidence(exactNets(d, key, now), key, {
+function stageEvidenceOf(d: Desk, key: string, now: number) {
+  return liveStageEvidence(exactNets(d, key, now), key, {
     history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
-  }, d.settings.minPf, stageLastOf(d.settings));
+  }, d.settings.minPf, stageGridOf(d.settings));
 }
 
 function eligibleEvidence(d: Desk, key: string, now: number) {
-  return axisEvidenceOf(d, key, now).some(set => set.eligible);
+  return stageEvidenceOf(d, key, now).some(set => set.stage === "exec" && set.eligible);
 }
 
 function axisPauseRemaining(d: Desk, key: string) {
@@ -846,22 +853,16 @@ async function consider(d: Desk, base: Base) {
   const exactCloses = exactNets(d, proofKey, Date.now());
   const axis = sequentialOnNets(exactCloses, d.settings.longN, d.settings.shortN,
     d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1);
-  const liveSets = d.mode === "LIVE" ? liveAxisEvidence(exactCloses, proofKey, {
+  const liveSets = d.mode === "LIVE" ? liveStageEvidence(exactCloses, proofKey, {
     history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
-  }, d.settings.minPf, stageLastOf(d.settings)) : [];
-  const liveReady = liveSets.some(set => set.eligible);
+  }, d.settings.minPf, stageGridOf(d.settings)) : [];
+  const liveReady = liveSets.some(set => set.stage === "exec" && set.eligible);
   if (d.mode === "LIVE" && (venue !== "bingx" || !liveReady)) {
-    const required = d.settings.evidenceHistory + BASE_SHORT_NS[0] + d.settings.evidenceLast;
-    const mainReady = liveSets.some(set => set.mainPassed);
-    const realReady = liveSets.filter(set => set.realPassed);
-    const realCloses = Math.max(0, ...realReady.map(set => set.real));
+    const required = BASE_LONG_NS[0] + BASE_SHORT_NS[0];
+    const deepest = [...liveSets].reverse().find(set => !set.eligible && set.available >= set.required);
     const reason = venue !== "bingx" ? "venue not enabled for signed entry" :
       exactCloses.length < required ? `Base samples ${exactCloses.length}/${required} on exact set` :
-      !liveSets.length ? "Base PF or outcome mix failed on exact set" :
-      !mainReady ? "Main Previous or negative Last not ready" :
-      !realReady.length ? "Real negative Last not ready" :
-      realCloses < EXEC_SHORT_N ? `Exec Short samples ${realCloses}/${EXEC_SHORT_N} on exact Real set` :
-      "Exec PF or negative Last failed on exact Real set";
+      deepest ? `${deepest.stage} PF or outcome checks failed on exact set` : "Stage Last-N samples or PF below minimum";
     log(d, `SKIP ${venue.toUpperCase()} ${base} ${reason}`);
     skip(reason);
     return;
@@ -1754,10 +1755,11 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
         ...hist,
         entryPolicy: "evidence",
         baseShortNs: BASE_SHORT_NS,
-        stageLast: stageLastOf(s),
+        stageWindows: stageGridOf(s),
         evidence: { ...REPLAY_EVIDENCE, history: s.evidenceHistory, last: s.evidenceLast, autoPf: s.autoPf === 1 },
         blockPauseBars: s.blockPauseBars,
         researchSignals: s.researchSignals === 1,
+        crossProjectSignals: s.crossProjectSignals === 1,
         researchPositions: s.researchPositions === 1,
         autoHold: s.replayAutoHold > 0,
         autoHoldLocal: s.replayAutoHold === 2,

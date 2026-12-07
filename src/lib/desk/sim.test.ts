@@ -230,40 +230,37 @@ test("chronological Exec validation keeps Block evidence independent and ignores
       const { base, main, real } = result.stageCounts;
       assert.ok(base >= main && main >= real && real >= result.passed.length);
       assert.ok(result.passed.every(trade => trade.side === "long"));
-      assert.equal(real, result.passed.length + result.insufficient + result.belowPf);
+      assert.equal(result.incoming.length, result.passed.length + result.insufficient + result.belowPf);
     }
   }
 });
 
-test("Axis children consume the exact parent and Real and Exec use each child's admissions", async () => {
-  const { projectAxis, AXIS_PREVIOUS, liveAxisEvidence } = await import("./progression.ts");
+test("Stage windows spawn exact children and Axis cannot change their admissions", async () => {
+  const { coordinateAxis, AXIS_PREVIOUS, liveStageEvidence } = await import("./progression.ts");
+  const { stageGrid, stageProgress, NEGATIVE_LAST_NS } = await import("./stage-tree.ts");
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const last = { base: 0, main: 0, real: 0, exec: 0 };
   const parent = Array.from({ length: 60 }, (_, i) => ({ index: i, net: i % 2 ? -1 : 2 }));
-  const all = projectAxis(parent, "BTC:long:cfg-A", rule, last);
-  assert.deepEqual(all.map(stage => stage.prev), AXIS_PREVIOUS);
-  assert.equal(new Set(all.map(stage => stage.key)).size, AXIS_PREVIOUS.length);
-  for (const stage of all) {
-    assert.equal(stage.main[0]?.index, stage.prev);
-    assert.equal(stage.real[0]?.index, stage.prev);
-    assert.equal(stage.exec[0]?.index, stage.prev + 10);
-    assert.equal(stage.execThin, 10);
-    assert.equal(stage.mainThin, stage.prev);
-    const only = projectAxis(parent, "BTC:long:cfg-A", rule, last, { previous: [stage.prev] })[0];
-    assert.deepEqual(stage, only);
+  const grid = stageGrid([6], [16], last);
+  grid.main.short = [0, 4];
+  grid.main.last = NEGATIVE_LAST_NS;
+  const lanes = new Map<string, { parentKey: string; rows: typeof parent }>();
+  const report = stageProgress(parent, "BTC:long:cfg-A", rule, grid, { include: () => true,
+    visit: lane => { if (lane.rows.length) lanes.set(lane.key, lane); } });
+  assert.equal(report.evaluated.main, 12);
+  for (const [key, lane] of lanes) {
+    if (lane.parentKey === "BTC:long:cfg-A") continue;
+    assert.ok(lane.rows.every(row => lanes.get(lane.parentKey)?.rows.includes(row)), key);
   }
-  assert.ok(projectAxis(parent, "BTC:short:cfg-A", rule, last).every(stage => !all.some(row => row.key === stage.key)));
-  const real5 = projectAxis(parent, "BTC:long:cfg-A", rule, { ...last, real: 5 })[0]!;
-  assert.equal(real5.realThin, 5);
-  assert.ok(real5.real.length < real5.main.length);
-  const own = projectAxis(parent.concat(Array.from({ length: 15 }, (_, i) => ({ index: 60 + i, net: -4 }))),
-    "BTC:long:cfg-A", rule, last);
-  assert.deepEqual(own[1]!.exec.filter(row => row.index < 60), all[1]!.exec);
-
-  assert.equal(liveAxisEvidence(parent.slice(0, 43).map(row => row.net), "BTC:long:cfg-A", rule, 1.15, last)
-    .some(stage => stage.eligible), false);
-  assert.equal(liveAxisEvidence(parent.slice(0, 44).map(row => row.net), "BTC:long:cfg-A", rule, 1.15, last)
-    .some(stage => stage.eligible), true);
+  const eligible = [...lanes.entries()].find(([key]) => key.endsWith("/exec:0:10:0"))!;
+  const before = eligible[1].rows.slice();
+  assert.ok(coordinateAxis(eligible[1].rows, eligible[0], rule, AXIS_PREVIOUS).some(row => row.prev === 4));
+  assert.deepEqual(eligible[1].rows, before);
+  const fixed = stageGrid([6], [16], last);
+  const qualifies = (n: number) => liveStageEvidence(parent.slice(0, n).map(row => row.net), "BTC:long:cfg-A",
+    rule, 1.15, fixed).some(stage => stage.stage === "exec" && stage.eligible);
+  assert.equal(qualifies(31), false);
+  assert.equal(qualifies(32), true);
 });
 
 test("Block Counts have scoped keys and only their own mature history can replace the matching parent", async () => {
@@ -279,4 +276,30 @@ test("Block Counts have scoped keys and only their own mature history can replac
   assert.equal(new Set(states.map(row => row.key)).size, 6);
   assert.equal(evaluateBlockCounts("BTC:short:normal-config", [], new Map(), new Set(), new Set(), 1.15)
     .every(row => row.state === "insufficient" && states.every(other => other.key !== row.key)), true);
+});
+
+test("Exec Short uses ten closes before its separate negative Last window", async () => {
+  const { stageGrid, stageProgress } = await import("./stage-tree.ts");
+  const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
+  const last = { base: 0, main: 0, real: 0, exec: 1 };
+  const grid = stageGrid([0], [0], last);
+  const rows = [...Array.from({ length: 10 }, (_, i) => i % 2 ? -1 : 2), -8, 999].map(net => ({ net }));
+  const exec: number[] = [];
+  stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
+    if (lane.stage === "exec") exec.push(...lane.rows.map(row => row.net));
+  } });
+  assert.deepEqual(exec, [999]);
+});
+
+test("stage lineage retains unknown positions and resumes once the exact decision window clears", async () => {
+  const { stageGrid, stageProgress } = await import("./stage-tree.ts");
+  const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
+  const last = { base: 0, main: 0, real: 0, exec: 0 };
+  const grid = stageGrid([0], [0], last);
+  const rows = [NaN, ...Array.from({ length: 11 }, (_, i) => i % 2 ? -1 : 3)].map((net, index) => ({ net, index }));
+  const exec: number[] = [];
+  stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
+    if (lane.stage === "exec") exec.push(...lane.rows.map(row => row.index));
+  } });
+  assert.deepEqual(exec, [11]);
 });

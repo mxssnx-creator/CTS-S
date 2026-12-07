@@ -42,13 +42,15 @@ export const DEFAULT_SETTINGS: Settings = {
   lastN: 3,
   evidenceHistory: EVIDENCE_WINDOWS.history,
   evidenceLast: EVIDENCE_WINDOWS.last,
-  lastBaseN: 0,
-  lastMainN: 0,
-  lastRealN: 0,
-  lastExecN: 0,
+  stageMainLong: 0,
+  stageMainShort: 0,
+  stageRealLong: 0,
+  stageRealShort: 0,
+  stageExecLong: 0,
   execShortN: EXEC_SHORT_N,
   blockPauseBars: 0,
   researchSignals: 0,
+  crossProjectSignals: 0,
   researchPositions: 0,
   replayStopCap: REPLAY_MAX_STOP_RATE,
   replayAutoHold: 0,
@@ -150,11 +152,12 @@ export function clampSettings(next: Settings): Settings {
   s.lastN = snapStep(s.lastN, 1, 6, 1);
   s.evidenceHistory = Math.round(clamp(s.evidenceHistory, 12, MAX_EVIDENCE_WINDOW));
   s.evidenceLast = Math.round(clamp(s.evidenceLast, 12, MAX_EVIDENCE_WINDOW));
-  for (const key of ["lastBaseN", "lastMainN", "lastRealN", "lastExecN"] as const) {
-    s[key] = Math.round(clamp(s[key], 0, 5));
+  for (const key of ["stageMainLong", "stageMainShort", "stageRealLong", "stageRealShort", "stageExecLong"] as const) {
+    s[key] = snapStep(s[key], 0, 60, 5);
   }
   s.execShortN = EXEC_SHORT_N;
   s.autoPf = Math.round(clamp(s.autoPf, 0, 1));
+  s.crossProjectSignals = Math.round(clamp(s.crossProjectSignals, 0, 1));
   s.researchSignals = Math.round(clamp(s.researchSignals, 0, 1));
   s.researchPositions = Math.round(clamp(s.researchPositions, 0, 1));
   s.replayStopCap = clamp(s.replayStopCap, .01, .12);
@@ -244,11 +247,13 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("lastN", "Last window", 1, 6, 1, 0, "Windows"),
   slider("evidenceHistory", "Evidence older closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
   slider("evidenceLast", "Evidence recent closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
-  slider("lastBaseN", "Base negative Last (0 off)", 0, 5, 1, 0, "Windows"),
-  slider("lastMainN", "Main negative Last (0 off)", 0, 5, 1, 0, "Windows"),
-  slider("lastRealN", "Real negative Last (0 off)", 0, 5, 1, 0, "Windows"),
-  slider("lastExecN", "Exec negative Last (0 off)", 0, 5, 1, 0, "Windows"),
+  slider("stageMainLong", "Main extra Long branch (0 off)", 0, 60, 5, 0, "Windows"),
+  slider("stageMainShort", "Main extra Short branch (0 off)", 0, 60, 5, 0, "Windows"),
+  slider("stageRealLong", "Real extra Long branch (0 off)", 0, 60, 5, 0, "Windows"),
+  slider("stageRealShort", "Real extra Short branch (0 off)", 0, 60, 5, 0, "Windows"),
+  slider("stageExecLong", "Exec extra Long branch (0 off)", 0, 60, 5, 0, "Windows"),
   slider("autoPf", "Auto PF sample adjustment", 0, 1, 1, 0, "Windows"),
+  slider("crossProjectSignals", "Cross-project candidate signals in replay", 0, 1, 1, 0, "Windows"),
   slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),
   slider("researchPositions", "Experimental stop, target and trail grid", 0, 1, 1, 0, "Windows"),
   slider("replayStopCap", "Replay initial stop cap", .01, .12, .005, 3, "Windows"),

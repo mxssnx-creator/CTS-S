@@ -5,7 +5,10 @@ export const RANGE_SIGNALS = [
   'triangle-break', 'beta-fade', 'impulse-failure', 'efficiency-pullback',
 ] as const;
 
+export const PORTABLE_SIGNALS = ["cts-c-donchian", "cts-ao-reclaim-confirmed", "cts-kn-momentum"] as const;
+
 export const NEW_SIGNALS = [
+  ...PORTABLE_SIGNALS,
   'fibonacci', 'retracement-control', 'double-turn', 'channel', 'forecast', 'bollinger-stoch', 'trend-combo',
   'swing-reclaim', 'inside-expansion', 'forecast-persistence', ...RANGE_SIGNALS,
 ] as const;
@@ -29,6 +32,13 @@ export function researchDirection(type: Experiment, lookback: number,
   const price = closes[end]!;
   const start = end - lookback;
   if (start < 1 || !(atr > 0) || !(price > 0)) return null;
+  if (type === "cts-kn-momentum") {
+    // The reference pairs EMA(8/21) with direction on the latest completed bar.
+    // CTS-S's stored OHLC replay has no volume, so this is a price-only variant.
+    if (fast > slow && price > previous) return "long";
+    if (fast < slow && price < previous) return "short";
+    return null;
+  }
   if (type === 'inside-expansion') {
     const parent = end - 2;
     const inside = end - 1;
@@ -73,6 +83,17 @@ export function researchDirection(type: Experiment, lookback: number,
   const slope = (xTimesY - midpoint * mean) / (n * (n * n - 1) / 12);
   const average = previous + mean / n;
   const deviation = Math.sqrt(Math.max(0, squares / n - (mean / n) ** 2));
+  if (type === "cts-c-donchian") {
+    if (up && previous <= high && price > high + 0.1 * atr) return "long";
+    if (down && previous >= low && price < low - 0.1 * atr) return "short";
+    return null;
+  }
+  if (type === "cts-ao-reclaim-confirmed") {
+    // Candle-only research proxy for the reference's independently confirmed signal.
+    if (up && slope > 0 && lows[end]! < low && price > low + 0.15 * atr && price > previous) return "long";
+    if (down && slope < 0 && highs[end]! > high && price < high - 0.15 * atr && price < previous) return "short";
+    return null;
+  }
   if (type === 'adx-breakout') {
     if (!((context.adx ?? 0) >= 22)) return null;
     if (up && context.di === 1 && price > high + .1 * atr) return 'long';

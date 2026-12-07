@@ -1,96 +1,43 @@
 import { clearsNeutral, effectiveMinPf, profitFactorOf } from "./coords.ts";
-import { BASE_SHORT_NS, LIVE_EVIDENCE, evidenceAt, evidencePrefix, evidenceWindowPf, negativeLastAt, positiveExecAt, type EvidenceRule, type StageLast } from "./evidence.ts";
+import { LIVE_EVIDENCE, evidencePrefix, evidenceWindowPf, type EvidenceRule } from "./evidence.ts";
+import { stageGrid, stageProgress, type Stage } from "./stage-tree.ts";
 
 export const AXIS_PREVIOUS = [0, 4, 6, 8, 10, 12] as const;
 export const BLOCK_COUNTS = [1, 2, 3, 4, 5, 6] as const;
 export const BLOCK_MIN_SAMPLES = 5;
 export const BLOCK_WINDOW = 25;
 
-export interface StageOutcome {
-  net: number;
-}
-
-export interface AxisProjection<T> {
-  prev: number;
-  key: string;
-  mainKey: string;
-  realKey: string;
-  main: T[];
-  real: T[];
-  exec: T[];
-  pending: Set<T>;
-  rejected: Set<T>;
-  mainThin: number;
-  realThin: number;
-  execThin: number;
-  confirmThin: number;
-}
-
-export function projectAxis<T extends StageOutcome>(
-  base: T[], laneKey: string, rule: EvidenceRule, last: StageLast,
-  options: { previous?: readonly number[]; confirm?: number; include?: (row: T) => boolean } = {},
-): AxisProjection<T>[] {
-  const parent = evidencePrefix(base.map(row => row.net));
-  return (options.previous ?? AXIS_PREVIOUS).map(prev => {
-    const mainKey = `${laneKey}/main:previous-${prev}:last-${last.main}`;
-    const realKey = `${mainKey}/real:last-${last.real}`;
-    const key = `${realKey}/exec:last-${last.exec}:confirm-${options.confirm ?? 0}`;
-    const main: T[] = [];
-    let mainThin = 0;
-    const own: number[] = [];
-    for (const [index, row] of base.entries()) {
-      if (index < Math.max(prev, last.main)) {
-        if (options.include?.(row) ?? true) mainThin++;
-        continue;
-      }
-      if (!negativeLastAt(parent, index, last.main, rule.lastPf, rule.autoPf, rule.autoMargin)) continue;
-      const samples = main.length;
-      const pf = samples >= prev
-        ? profitFactorOf(own.slice(samples - prev))
-        : evidenceWindowPf(parent, index - prev, index);
-      if (prev && !clearsNeutral(pf, effectiveMinPf(rule.lastPf, prev, rule.autoPf ?? false, rule.autoMargin))) continue;
-      main.push(row);
-      own.push(row.net);
-    }
-    const mainPrefix = evidencePrefix(main.map(row => row.net));
-    let realThin = 0;
-    const real = main.filter((row, count) => {
-      if (count < last.real && (options.include?.(row) ?? true)) realThin++;
-      return negativeLastAt(mainPrefix, count, last.real, rule.lastPf, rule.autoPf, rule.autoMargin);
-    });
-    const realPrefix = evidencePrefix(real.map(row => row.net));
-    const exec: T[] = [];
-    const pending = new Set<T>();
-    const rejected = new Set<T>();
-    let execThin = 0;
-    let confirmThin = 0;
-    const confirm = options.confirm ?? 0;
-    const confirmed: number[] = [];
-    let gain = 0;
-    let loss = 0;
-    for (const [closed, row] of real.entries()) {
-      const positive = positiveExecAt(realPrefix, closed, rule.lastPf, rule.autoPf ?? false, rule.autoMargin);
-      const negative = negativeLastAt(realPrefix, closed, last.exec, rule.lastPf, rule.autoPf, rule.autoMargin);
-      const completeCount = options.include?.(row) ?? true;
-      if (positive.reason === "insufficient") {
-        if (completeCount) { pending.add(row); execThin++; }
-      } else if (positive.ok && negative && confirmed.length < confirm) {
-        if (completeCount) { pending.add(row); confirmThin++; }
-      } else if (!positive.ok || !negative || (confirm > 0 && !(gain > 0 &&
-        gain >= loss * effectiveMinPf(rule.lastPf, confirm, rule.autoPf ?? false, rule.autoMargin)))) {
-        if (completeCount) rejected.add(row);
-      } else {
-        exec.push(row);
-      }
-      if (confirm && positive.ok && negative) {
-        const old = confirmed.length >= confirm ? confirmed[confirmed.length - confirm]! : 0;
-        gain += Math.max(0, row.net) - Math.max(0, old);
-        loss += Math.max(0, -row.net) - Math.max(0, -old);
-        confirmed.push(row.net);
+/** Axis is a sibling strategy over a completed stage set, not a stage window. */
+export function coordinateAxis<T extends { net: number }>(
+  settledSet: readonly T[], setKey: string, rule: EvidenceRule, previous: readonly number[] = AXIS_PREVIOUS,
+  active: (row: T) => number = () => 0, paused: (row: T) => number = () => 0,
+) {
+  const prefix = evidencePrefix(settledSet.map(row => row.net));
+  const result = new Map<string, { key: string; prev: number; last: number; cont: number; pause: number;
+    outcome: "positive" | "negative"; rows: T[] }>();
+  for (const [i, row] of settledSet.entries()) for (const prev of previous) {
+    if (i < prev) continue;
+    const parentPf = prev ? evidenceWindowPf(prefix, i - prev, i) : null;
+    const floor = effectiveMinPf(rule.lastPf, prev, rule.autoPf ?? false, rule.autoMargin);
+    const pause = Math.min(8, Math.max(0, Math.floor(paused(row))));
+    for (let last = 0; last <= Math.min(4, i); last++) {
+      if (prefix.unknown[i] !== prefix.unknown[i - last]) continue;
+      const net = prefix.win[i]! - prefix.win[i - last]! - (prefix.loss[i]! - prefix.loss[i - last]!);
+      const outcome = net < 0 ? "negative" : "positive";
+      for (let cont = 0; cont <= Math.min(8, Math.floor(active(row))); cont++) {
+        const key = `${setKey}/axis:${prev}:${last}:${outcome}:${cont}:${pause}`;
+        const lane = result.get(key);
+        if (prev) {
+          const pf = lane && lane.rows.length >= prev ?
+            profitFactorOf(lane.rows.slice(-prev).map(item => item.net)) : parentPf;
+          if (!clearsNeutral(pf, floor)) continue;
+        }
+        if (lane) lane.rows.push(row);
+        else result.set(key, { key, prev, last, cont, pause, outcome, rows: [row] });
       }
     }
-    return { prev, key, mainKey, realKey, main, real, exec, pending, rejected, mainThin, realThin, execThin, confirmThin };
-  });
+  }
+  return [...result.values()];
 }
 
 function measuredPf(nets: readonly number[]) {
@@ -120,28 +67,18 @@ export function evaluateBlockCounts(
   });
 }
 
-export function liveAxisEvidence(nets: number[], laneKey: string,
-  windows: Pick<EvidenceRule, "history" | "last" | "autoPf">, minPf: number, last: StageLast) {
-  if (!nets.every(Number.isFinite)) return [];
-  const prefix = evidencePrefix(nets);
+export function liveStageEvidence(nets: number[], laneKey: string,
+  windows: Pick<EvidenceRule, "history" | "last" | "autoPf">, minPf: number, grid = stageGrid()) {
+  const rule = { ...windows, minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
+    lastPf: Math.max(LIVE_EVIDENCE.lastPf, minPf) };
   const current = { net: 0 };
-  return BASE_SHORT_NS.flatMap(short => {
-    const rule = { ...windows, short, minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
-      lastPf: Math.max(LIVE_EVIDENCE.lastPf, minPf) };
-    const passes = (index: number) => evidenceAt(prefix, index, rule).ok &&
-      negativeLastAt(prefix, index, last.base, rule.lastPf, rule.autoPf);
-    if (!passes(nets.length)) return [];
-    const key = JSON.stringify([laneKey, "base", rule.history, short, rule.last, last.base, rule.minPf, rule.lastPf, rule.autoPf]);
-    const parent = nets.flatMap((net, index) => passes(index) ? [{ net }] : []);
-    parent.push(current);
-    return projectAxis(parent, key, rule, last).map(stage => ({
-      key: stage.key, prev: stage.prev, short,
-      base: parent.length - 1,
-      main: stage.main.length - Number(stage.main.at(-1) === current),
-      real: stage.real.length - Number(stage.real.at(-1) === current),
-      mainPassed: stage.main.at(-1) === current,
-      realPassed: stage.real.at(-1) === current,
-      eligible: stage.exec.at(-1) === current,
-    }));
-  });
+  const source = nets.map(net => ({ net })).concat(current);
+  const ready: { key: string; stage: Stage; available: number; required: number; eligible: boolean }[] = [];
+  stageProgress(source, laneKey, rule, grid, { candidate: current, include: row => row === current, visit: lane => {
+    const eligible = lane.rows.at(-1) === current;
+    if (lane.input.at(-1) !== current) return;
+    ready.push({ key: lane.key, stage: lane.stage, available: lane.input.length - 1,
+      required: lane.window.long + lane.window.short + lane.window.last, eligible });
+  } });
+  return ready;
 }
