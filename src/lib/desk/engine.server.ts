@@ -1,5 +1,6 @@
+import { liveAxisEvidence } from "./progression";
 import { closedMinuteHistory, nextScanBatch, syncScanQueue } from "./scan";
-import { BASE_SHORT_NS, EXEC_SHORT_N, liveEvidence, MAX_EVIDENCE_WINDOW, REPLAY_EVIDENCE } from "./evidence";
+import { BASE_SHORT_NS, EXEC_SHORT_N, MAX_EVIDENCE_WINDOW, REPLAY_EVIDENCE } from "./evidence";
 import { DEFAULT_SETTINGS, clampSettings, venueCost } from "./settings";
 import { runSelfTests } from "./selftest";
 import {
@@ -164,8 +165,6 @@ interface Desk {
   seen: Set<string>;
   firstFillDay: string;
   lock: boolean;
-  closedNets: number[];
-  completeCloseSamples: boolean;
   executionEvidence: Map<string, { ts: number; net: number }[]>;
   executionEvidenceGcAt?: number;
   mids: Partial<Record<Base, number[]>>;
@@ -176,7 +175,7 @@ interface Desk {
   lastMinuteBoot: number;
   namesPending: boolean;
   evaluatedNames: Set<Base>;
-  axisCool: number;
+  axisPauseBySet: Map<string, number>;
   ideaAt: Partial<Record<Base, number>>;
   arbLogAt: number;
   /** Live scan list. Forced majors first, then the ranked extras, up to symbolCount. */
@@ -254,8 +253,6 @@ function createDesk(): Desk {
     seen: new Set(),
     firstFillDay: "",
     lock: false,
-    closedNets: [],
-    completeCloseSamples: true,
     executionEvidence: new Map(),
     mids: {},
     rets: {},
@@ -264,7 +261,7 @@ function createDesk(): Desk {
     lastMinuteBoot: 0,
     namesPending: false,
     evaluatedNames: new Set(),
-    axisCool: 0,
+    axisPauseBySet: new Map(),
     ideaAt: {},
     arbLogAt: 0,
     names: [...BASES],
@@ -333,13 +330,26 @@ function stageLastOf(s: Settings) {
   return { base: s.lastBaseN, main: s.lastMainN, real: s.lastRealN, exec: s.lastExecN };
 }
 
+function exactNets(d: Desk, key: string, now: number) {
+  return (d.executionEvidence.get(key) ?? [])
+    .filter(({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now).map(({ net }) => net);
+}
+
+function axisEvidenceOf(d: Desk, key: string, now: number) {
+  return liveAxisEvidence(exactNets(d, key, now), key, {
+    history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
+  }, d.settings.minPf, stageLastOf(d.settings));
+}
+
 function eligibleEvidence(d: Desk, key: string, now: number) {
-  const rows = d.executionEvidence.get(key) ?? [];
-  const recent = rows.filter(({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now);
-  const nets = recent.map(({ net }) => net);
-  return BASE_SHORT_NS.some(short => liveEvidence(nets, d.settings.minPf, {
-    history: d.settings.evidenceHistory, short, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
-  }, stageLastOf(d.settings)));
+  return axisEvidenceOf(d, key, now).some(set => set.eligible);
+}
+
+function axisPauseRemaining(d: Desk, key: string) {
+  const count = d.axisPauseBySet.get(key) ?? 0;
+  if (count === 1) d.axisPauseBySet.delete(key);
+  else if (count > 1) d.axisPauseBySet.set(key, count - 1);
+  return count;
 }
 
 function accrueEvidence(d: Desk, p: Pos, qty: number, price: number | null, final: boolean) {
@@ -363,7 +373,9 @@ function accrueEvidence(d: Desk, p: Pos, qty: number, price: number | null, fina
   if (ts - (d.executionEvidenceGcAt ?? 0) >= 60_000) {
     d.executionEvidenceGcAt = ts;
     for (const [key, rows] of d.executionEvidence) {
-      if ((rows.at(-1)?.ts ?? 0) <= ts - EVIDENCE_MAX_AGE_MS) d.executionEvidence.delete(key);
+      if ((rows.at(-1)?.ts ?? 0) > ts - EVIDENCE_MAX_AGE_MS) continue;
+      d.executionEvidence.delete(key);
+      d.axisPauseBySet.delete(key);
     }
   }
 }
@@ -374,10 +386,6 @@ function keyOf(venue: VenueId, base: Base): string {
 
 function heal(d: Desk) {
   d.settings = clampSettings({ ...DEFAULT_SETTINGS, ...d.settings });
-  if (!d.completeCloseSamples || !d.closedNets) {
-    d.closedNets = [];
-    d.completeCloseSamples = true;
-  }
   if (!d.executionEvidence) d.executionEvidence = new Map();
   if (!d.mids) d.mids = {};
   if (!d.rets) d.rets = {};
@@ -388,11 +396,10 @@ function heal(d: Desk) {
   if (!d.scanQueue) d.scanQueue = [];
   if (!d.scanStatus) d.scanStatus = new Map();
   if (!d.ideaAt) d.ideaAt = {};
-  if (!Number.isFinite(d.axisCool)) d.axisCool = 0;
+  if (!d.axisPauseBySet) d.axisPauseBySet = new Map();
   if (!Array.isArray(d.names) || d.names.length < BASES.length) d.names = [...BASES];
   if (!Number.isFinite(d.namesAt)) d.namesAt = 0;
   if (!Number.isFinite(d.nameWant)) d.nameWant = 0;
-  if (d.closedNets.length > 80) d.closedNets.splice(0, d.closedNets.length - 80);
 }
 
 function pushMid(d: Desk, base: Base, px: number) {
@@ -829,18 +836,34 @@ async function consider(d: Desk, base: Base) {
     d.ideaAt[base] = Date.now();
     agent(d, "VAULT", `${base} ${kind} → ${lean}`, "run");
   }
-  const axis = sequentialOnNets(d.closedNets, d.settings.longN, d.settings.shortN, d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1);
   const proofKey = executionKey(d, venue, base, lean, kind);
-  if (d.mode === "LIVE" && (venue !== "bingx" || !eligibleEvidence(d, proofKey, Date.now()))) {
-    const reason = "strategy execution evidence below minimum";
-    log(d, `SKIP ${venue.toUpperCase()} ${base} ${reason}`);
-    skip(reason);
+  const pause = axisPauseRemaining(d, proofKey);
+  if (pause > 0) {
+    log(d, `SKIP ${base} axis pause ${pause - 1} left`);
+    skip("axis pause");
     return;
   }
-  if (d.axisCool > 0) {
-    d.axisCool -= 1;
-    log(d, `SKIP ${base} axis pause ${d.axisCool} left`);
-    skip("axis pause");
+  const exactCloses = exactNets(d, proofKey, Date.now());
+  const axis = sequentialOnNets(exactCloses, d.settings.longN, d.settings.shortN,
+    d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1);
+  const liveSets = d.mode === "LIVE" ? liveAxisEvidence(exactCloses, proofKey, {
+    history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
+  }, d.settings.minPf, stageLastOf(d.settings)) : [];
+  const liveReady = liveSets.some(set => set.eligible);
+  if (d.mode === "LIVE" && (venue !== "bingx" || !liveReady)) {
+    const required = d.settings.evidenceHistory + BASE_SHORT_NS[0] + d.settings.evidenceLast;
+    const mainReady = liveSets.some(set => set.mainPassed);
+    const realReady = liveSets.filter(set => set.realPassed);
+    const realCloses = Math.max(0, ...realReady.map(set => set.real));
+    const reason = venue !== "bingx" ? "venue not enabled for signed entry" :
+      exactCloses.length < required ? `Base samples ${exactCloses.length}/${required} on exact set` :
+      !liveSets.length ? "Base PF or outcome mix failed on exact set" :
+      !mainReady ? "Main Previous or negative Last not ready" :
+      !realReady.length ? "Real negative Last not ready" :
+      realCloses < EXEC_SHORT_N ? `Exec Short samples ${realCloses}/${EXEC_SHORT_N} on exact Real set` :
+      "Exec PF or negative Last failed on exact Real set";
+    log(d, `SKIP ${venue.toUpperCase()} ${base} ${reason}`);
+    skip(reason);
     return;
   }
   if (d.positions.filter((p) => p.side === lean).length >= d.settings.axisCont) {
@@ -1157,9 +1180,7 @@ async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine
     d.worst = `${p.base} ${p.side} ${net.toFixed(2)} ${why}`;
   }
   d.positions = d.positions.filter((x) => x.id !== p.id);
-  if (p.exitNet !== undefined) d.closedNets.push(net);
-  if (d.closedNets.length > 80) d.closedNets.splice(0, d.closedNets.length - 80);
-  if (lost) d.axisCool = d.settings.axisPause;
+  if (lost && p.evidence) d.axisPauseBySet.set(p.evidence.key, d.settings.axisPause);
   log(d, `EXIT ${p.venue.toUpperCase()} ${p.base} ${p.side} ${net >= 0 ? "+" : ""}${net.toFixed(2)} ${why} · ${slipNote}`, tone);
   if (net <= -100) {
     const ping = `LOSS ${p.base} ${p.side} ${net.toFixed(2)} · ${why}`;
@@ -1374,12 +1395,16 @@ async function scanArb(d: Desk) {
     if (!a || !b || Date.now() - a.ts > 15_000 || Date.now() - b.ts > 15_000) continue;
     const plan = arbPlan(a.last, b.last, cost.roundTrip, d.settings.arbMinBps);
     if (!plan) continue;
-    const axis = sequentialOnNets(d.closedNets, d.settings.longN, d.settings.shortN, d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1);
-    if (!axis.ok || d.axisCool > 0) return;
+    const longKey = executionKey(d, plan.cheap, base, "long", "arb");
+    const shortKey = executionKey(d, plan.rich, base, "short", "arb");
+    const axes = [longKey, shortKey].map(key => sequentialOnNets(exactNets(d, key, Date.now()),
+      d.settings.longN, d.settings.shortN, d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1));
+    const onPause = [longKey, shortKey].map(key => axisPauseRemaining(d, key)).some(Boolean);
+    if (axes.some(axis => !axis.ok) || onPause) continue;
     const pairId = `arb${d.seq}`;
     const cheapPx = plan.cheap === "bingx" ? a.last : b.last;
     const richPx = plan.rich === "bingx" ? a.last : b.last;
-    const requested = sizedFraction(d.settings.maxPerTrade, axis.passed, d.settings.volumeRatio * (TYPE_VOLUME.arb / 0.12)) * 0.4;
+    const requested = sizedFraction(d.settings.maxPerTrade, Math.min(...axes.map(axis => axis.passed)), d.settings.volumeRatio * (TYPE_VOLUME.arb / 0.12)) * 0.4;
     const margin = Math.max(0, equityOf(d)) * requested * 0.5;
     if (!(margin > 1)) return;
     const openLeg = async (venue: VenueId, side: Side, px0: number) => {
@@ -1413,6 +1438,8 @@ async function scanArb(d: Desk) {
         baseDist: Math.abs(px - stop),
         trail: "fixed",
         pairId,
+        evidence: { key: executionKey(d, venue, base, side, "arb"), paper: true,
+          net: -fee * (1 + d.settings.slipOfFees), valid: true },
       };
       d.positions.push(pos);
       if (side === "long") d.longs += 1;
@@ -1750,6 +1777,7 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
         pfOrderRatio: s.pfOrderRatio,
         volumeRatio: s.volumeRatio,
         axisVolume: s.axisVolume,
+        maxConcurrent: s.maxOpen,
         dynRatio: s.trailDyn,
         longN: s.longN,
         shortN: s.shortN,

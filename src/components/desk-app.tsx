@@ -809,7 +809,17 @@ function SimPanel({
                     </td>
                     {sim.exec && <td className="px-3 py-2">{l.block?.reason}
                       {l.block?.baseShortN ? ` · Base ≥${l.block.baseRequired} closes · ${l.block.baseValidationAdmissions} admissions` : ""}
-                      {l.block?.coordination ? ` / ${l.block.coordination}` : ""}</td>}
+                      {l.block?.coordination ? ` / ${l.block.coordination}` : ""}
+                      {l.block?.axisValidation?.length ? <details className="mt-1 whitespace-nowrap">
+                        <summary className="cursor-pointer">Axis and sample counts</summary>
+                        {l.block.samples && <p>Raw fit/validation/recent {l.block.samples.fit}/{l.block.samples.validation}/{l.block.samples.recent} (min {l.block.samples.rawRequired} each)</p>}
+                        {l.block.axisValidation.map(a => <p key={`${a.side}-${a.prev}`}>
+                          {a.side} Previous {a.prev} · Main {a.main} · Real {a.real} · Exec {a.exec} · {a.reason}
+                          {" · "}short on samples M/R/E/confirm {a.mainThin}/{a.realThin}/{a.execThin}/{a.confirmThin}
+                        </p>)}
+                        {l.block.blockForward?.map(b => <p key={b.count}>Block {b.count} · qualified {b.qualified} · insufficient {b.insufficient} · PF rejected {b.belowPf}</p>)}
+                      </details> : null}
+                    </td>}
                   </tr>
                 ))}
               </tbody>

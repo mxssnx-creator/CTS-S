@@ -234,3 +234,49 @@ test("chronological Exec validation keeps Block evidence independent and ignores
     }
   }
 });
+
+test("Axis children consume the exact parent and Real and Exec use each child's admissions", async () => {
+  const { projectAxis, AXIS_PREVIOUS, liveAxisEvidence } = await import("./progression.ts");
+  const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
+  const last = { base: 0, main: 0, real: 0, exec: 0 };
+  const parent = Array.from({ length: 60 }, (_, i) => ({ index: i, net: i % 2 ? -1 : 2 }));
+  const all = projectAxis(parent, "BTC:long:cfg-A", rule, last);
+  assert.deepEqual(all.map(stage => stage.prev), AXIS_PREVIOUS);
+  assert.equal(new Set(all.map(stage => stage.key)).size, AXIS_PREVIOUS.length);
+  for (const stage of all) {
+    assert.equal(stage.main[0]?.index, stage.prev);
+    assert.equal(stage.real[0]?.index, stage.prev);
+    assert.equal(stage.exec[0]?.index, stage.prev + 10);
+    assert.equal(stage.execThin, 10);
+    assert.equal(stage.mainThin, stage.prev);
+    const only = projectAxis(parent, "BTC:long:cfg-A", rule, last, { previous: [stage.prev] })[0];
+    assert.deepEqual(stage, only);
+  }
+  assert.ok(projectAxis(parent, "BTC:short:cfg-A", rule, last).every(stage => !all.some(row => row.key === stage.key)));
+  const real5 = projectAxis(parent, "BTC:long:cfg-A", rule, { ...last, real: 5 })[0]!;
+  assert.equal(real5.realThin, 5);
+  assert.ok(real5.real.length < real5.main.length);
+  const own = projectAxis(parent.concat(Array.from({ length: 15 }, (_, i) => ({ index: 60 + i, net: -4 }))),
+    "BTC:long:cfg-A", rule, last);
+  assert.deepEqual(own[1]!.exec.filter(row => row.index < 60), all[1]!.exec);
+
+  assert.equal(liveAxisEvidence(parent.slice(0, 43).map(row => row.net), "BTC:long:cfg-A", rule, 1.15, last)
+    .some(stage => stage.eligible), false);
+  assert.equal(liveAxisEvidence(parent.slice(0, 44).map(row => row.net), "BTC:long:cfg-A", rule, 1.15, last)
+    .some(stage => stage.eligible), true);
+});
+
+test("Block Counts have scoped keys and only their own mature history can replace the matching parent", async () => {
+  const { evaluateBlockCounts } = await import("./progression.ts");
+  const normal = [3, -1, 3, -1, 3, -1];
+  const own = new Map<number, number[]>([[2, [-4, -4, 1, -4, 1]], [3, [8, 8, 8, -1, 8]]]);
+  const active = new Set([4]);
+  const paused = new Set([5]);
+  const states = evaluateBlockCounts("BTC:long:normal-config", normal, own, active, paused, 1.15);
+  assert.deepEqual(states.map(row => row.state), ["qualified", "min-pf", "qualified", "active", "paused", "qualified"]);
+  assert.deepEqual(states.map(row => row.source), ["parent", "own", "own", "parent", "parent", "parent"]);
+  assert.equal(states[1]!.minPf, 3);
+  assert.equal(new Set(states.map(row => row.key)).size, 6);
+  assert.equal(evaluateBlockCounts("BTC:short:normal-config", [], new Map(), new Set(), new Set(), 1.15)
+    .every(row => row.state === "insufficient" && states.every(other => other.key !== row.key)), true);
+});
