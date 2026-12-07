@@ -47,6 +47,17 @@ export const DEFAULT_SETTINGS: Settings = {
   researchSignals: 0,
   researchPositions: 0,
   replayStopCap: REPLAY_MAX_STOP_RATE,
+  replayAutoHold: 0,
+  replayHoldCapBars: 0,
+  replayTightTpHoldBars: 0,
+  replayTightTpAtr: 2.2,
+  replayCostBuffer: 0,
+  replayExecAligned: 0,
+  replayDirectionalBlock: 0,
+  replayExecConfirmN: 0,
+  replayTightTpEqualVolume: 1,
+  replayTightTpCostFloor: 0,
+  replayQualificationSlip: 0,
   autoPf: 0,
   axisCont: 5,
   axisPause: 3,
@@ -63,6 +74,32 @@ export const DEFAULT_SETTINGS: Settings = {
   posNeed: 2,
   bingxEnv: 1,
 };
+
+const replayPresetBase = {
+  replayHoldCapBars: 0,
+  replayTightTpHoldBars: 0,
+  replayTightTpAtr: 2.2,
+  replayCostBuffer: 0,
+  replayDirectionalBlock: 0,
+  replayExecConfirmN: 0,
+  replayTightTpEqualVolume: 1,
+  replayTightTpCostFloor: 0,
+} as const;
+
+export const REPLAY_COORDINATION_PRESETS = {
+  native: {
+    ...replayPresetBase,
+    replayAutoHold: 0,
+    replayExecAligned: 0,
+    replayQualificationSlip: 0,
+  },
+  costCalibratedAuto: {
+    ...replayPresetBase,
+    replayAutoHold: 1,
+    replayExecAligned: 1,
+    replayQualificationSlip: .5,
+  },
+} as const;
 
 export const FEE_RATE: Record<"bybit" | "bingx", number> = {
   bybit: 0.00055,
@@ -114,6 +151,17 @@ export function clampSettings(next: Settings): Settings {
   s.researchSignals = Math.round(clamp(s.researchSignals, 0, 1));
   s.researchPositions = Math.round(clamp(s.researchPositions, 0, 1));
   s.replayStopCap = clamp(s.replayStopCap, .01, .12);
+  s.replayAutoHold = Math.round(clamp(s.replayAutoHold, 0, 2));
+  s.replayHoldCapBars = Math.round(clamp(s.replayHoldCapBars, 0, 36));
+  s.replayTightTpHoldBars = Math.round(clamp(s.replayTightTpHoldBars, 0, 36));
+  s.replayTightTpAtr = clamp(s.replayTightTpAtr, 1, 5);
+  s.replayCostBuffer = clamp(s.replayCostBuffer, 0, .5);
+  s.replayExecAligned = Math.round(clamp(s.replayExecAligned, 0, 2));
+  s.replayDirectionalBlock = Math.round(clamp(s.replayDirectionalBlock, 0, 1));
+  s.replayExecConfirmN = Math.round(clamp(s.replayExecConfirmN, 0, 24));
+  s.replayTightTpEqualVolume = Math.round(clamp(s.replayTightTpEqualVolume, 0, 1));
+  s.replayTightTpCostFloor = Math.round(clamp(s.replayTightTpCostFloor, 0, 1));
+  s.replayQualificationSlip = clamp(s.replayQualificationSlip, 0, 1);
   s.blockPauseBars = Math.round(clamp(s.blockPauseBars, 0, 60));
   s.axisCont = Math.round(clamp(s.axisCont, 1, 12));
   s.axisPause = Math.round(clamp(s.axisPause, 1, 12));
@@ -193,6 +241,17 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),
   slider("researchPositions", "Experimental stop, target and trail grid", 0, 1, 1, 0, "Windows"),
   slider("replayStopCap", "Replay initial stop cap", .01, .12, .005, 3, "Windows"),
+  slider("replayAutoHold", "Auto hold 0 native, 1 wide, 2 near native", 0, 2, 1, 0, "Windows"),
+  slider("replayHoldCapBars", "Replay hold cap bars (0 native)", 0, 36, 1, 0, "Windows"),
+  slider("replayTightTpHoldBars", "Tight target hold cap bars (0 native)", 0, 36, 1, 0, "Windows"),
+  slider("replayTightTpAtr", "Tight target threshold in ATR", 1, 5, .1, 1, "Windows"),
+  slider("replayCostBuffer", "Extra validation slippage of fees", 0, .5, .05, 2, "Costs"),
+  slider("replayExecAligned", "Exec ranking 0 native, 1 prefer, 2 require", 0, 2, 1, 0, "Windows"),
+  slider("replayDirectionalBlock", "Independent Block history by direction", 0, 1, 1, 0, "Windows"),
+  slider("replayExecConfirmN", "Exec follow-up closes (0 off)", 0, 24, 1, 0, "Windows"),
+  slider("replayTightTpEqualVolume", "Raise tight-target weight to common ratio", 0, 1, 1, 0, "Windows"),
+  slider("replayTightTpCostFloor", "Raise tight-target distances to fee floor", 0, 1, 1, 0, "Windows"),
+  slider("replayQualificationSlip", "Minimum qualification slippage of fees", 0, 1, .05, 2, "Costs"),
   slider("blockPauseBars", "Replay loss pause bars", 0, 60, 1, 0, "Windows"),
   slider("posNeed", "Last 1–4 windows that must pass", 2, 4, 1, 0, "Windows"),
   slider("minPf", "Min profit factor", 1.01, 2.5, 0.01, 2, "Windows"),

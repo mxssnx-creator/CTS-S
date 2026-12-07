@@ -36,6 +36,10 @@ interface ReplayRisk {
   /** Explicit quorum candidates for a controlled replay. */
   posNeeds?: number[];
   blockPauseBars?: number;
+  maxHoldBars?: number;
+  tightTpHoldBars?: number;
+  tightTpAtr?: number;
+  tightTpCostFloor?: boolean;
 }
 
 export interface SimInput extends ReplayRisk {
@@ -72,6 +76,14 @@ export interface SimInput extends ReplayRisk {
   evidence?: EvidenceRule;
   researchSignals?: boolean;
   researchPositions?: boolean;
+  autoHold?: boolean;
+  autoHoldLocal?: boolean;
+  qualificationSlipOfFees?: number;
+  validationCostBuffer?: number;
+  execAligned?: number;
+  directionalBlock?: boolean;
+  execConfirmN?: number;
+  tightTpEqualVolume?: boolean;
 }
 
 type TypeId = Experiment | "mom" | "rev" | "brk" | "pull" | "xsec" | "arb" | "sqz" | "rel" | "stretch" | "rsi" | "sar" | "eff" | "retest" | "macd" | "reclaim" | "rsifade";
@@ -141,7 +153,10 @@ interface LaneBook {
   prefixWin: number[];
   prefixLoss: number[];
   posCounts: number[];
+  entryRejects?: EntryRejects;
 }
+
+type EntryRejects = { invalid: number; stopCost: number; targetCost: number; stopCap: number };
 
 interface DeskTrade {
   entryBar: number;
@@ -451,7 +466,7 @@ function isPack(type: TypeId): boolean {
 }
 
 function configs(volumeScale: number, dynDefault: number, packOnly = false, research = false,
-  researchPositions = false): Config[] {
+  researchPositions = false, autoHold = false, tightTpAtr = 2.2, autoHoldLocal = false): Config[] {
   const trails: { trail: TrailMode; dynRatio: number }[] = [
     { trail: "off", dynRatio: 0 },
     { trail: "fixed", dynRatio: 0 },
@@ -543,6 +558,14 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
     for (const side of SIDES) {
       push({ ...row, side, trail: "off", dynRatio: 0, pack: true });
       push({ ...row, side, trail: "fixed", dynRatio: 0, pack: true });
+    }
+  }
+  if (autoHold && !packOnly) {
+    for (const cfg of out.slice()) {
+      // Tight targets are tested at shorter horizons as well as their native hold.
+      const durations = autoHoldLocal ? [Math.max(2, cfg.hold - 2), cfg.hold + 2] :
+        cfg.tpAtr <= tightTpAtr ? [2, 3, 4, 6, 8, 12] : [4, 6, 8, 12, 16, 24];
+      for (const hold of durations) push({ ...cfg, hold });
     }
   }
   return out;
@@ -835,8 +858,13 @@ function* walkLane(
   risk: ReplayRisk,
   allow?: (i: number, base: number, side: Side) => boolean,
   checkpoint?: number,
+  collectRejects = false,
 ): Generator<LaneBook, LaneBook> {
   const trades: ClosedTrade[] = [];
+  const rejected: EntryRejects | undefined = collectRejects ? { invalid: 0, stopCost: 0, targetCost: 0, stopCap: 0 } : undefined;
+  const cap = (n: number | undefined) => n !== undefined && Number.isInteger(n) && n > 0 ? n : Infinity;
+  const tightHold = cfg.tpAtr <= (risk.tightTpAtr ?? 2.2) ? cap(risk.tightTpHoldBars) : Infinity;
+  const hold = Math.min(cfg.hold, cap(risk.maxHoldBars), tightHold);
   let pos: {
     base: number;
     side: Side;
@@ -892,7 +920,7 @@ function* walkLane(
     pos = null;
   };
   for (let i = WARMUP; i <= last; i++) {
-    if (i === checkpoint) yield summarizeLane(cfg, trades.slice());
+    if (i === checkpoint) yield summarizeLane(cfg, trades.slice(), rejected && { ...rejected });
     if (pos) {
       const open = m.open[pos.base]![i]!;
       const high = m.high[pos.base]![i]!;
@@ -903,7 +931,8 @@ function* walkLane(
         const peak = pos.side === "long" ? Math.max(pos.peak, high) : Math.min(pos.peak, low);
         pos.peak = peak;
         updateTrail(pos, i);
-        if (pos && (i - pos.bar + 1 >= pos.hold || i === last)) closeAt(i, m.close[pos.base]![i]!, i === last ? "mark" : "time");
+        const expired = i - pos.bar + 1 >= pos.hold;
+        if (expired || i === last) closeAt(i, m.close[pos.base]![i]!, expired ? "time" : "mark");
       }
       // The next open is the first entry price available after an intrabar exit.
       continue;
@@ -918,17 +947,27 @@ function* walkLane(
     if (allow && !allow(i, sig.base, sig.side)) continue;
     const atr = m.atr[sig.base]?.[i - 1];
     const entry = m.open[sig.base]?.[i];
-    if (!finite(atr) || !finite(entry) || !(entry > 0) || !(atr > 0)) continue;
+    if (!finite(atr) || !finite(entry) || !(entry > 0) || !(atr > 0)) {
+      if (rejected) rejected.invalid++;
+      continue;
+    }
     const minPx = entry * costRate * minDistMult;
     const scale = risk.distanceScale ?? 1;
     let dist = cfg.stopAtr * atr * scale;
     let tpDist = cfg.tpAtr * atr * scale;
-    if (cfg.pack && dist > 0 && (dist < minPx || tpDist < minPx)) {
+    if ((cfg.pack || (risk.tightTpCostFloor && cfg.tpAtr <= (risk.tightTpAtr ?? 2.2))) && dist > 0 && (dist < minPx || tpDist < minPx)) {
       const reward = tpDist / dist;
       dist = Math.max(dist, minPx);
       tpDist = Math.max(minPx * (Number.isFinite(reward) ? reward : 1.4), tpDist);
     }
-    if (tpDist < minPx || dist < minPx || dist > entry * (risk.maxStopRate ?? 0.05)) continue;
+    if (tpDist < minPx || dist < minPx || dist > entry * (risk.maxStopRate ?? 0.05)) {
+      if (rejected) {
+        if (dist < minPx) rejected.stopCost++;
+        else if (tpDist < minPx) rejected.targetCost++;
+        else rejected.stopCap++;
+      }
+      continue;
+    }
     const stop = sig.side === "long" ? entry - dist : entry + dist;
     const tp = sig.side === "long" ? entry + tpDist : entry - tpDist;
     if (!(stop > 0) || !(tp > 0)) continue;
@@ -939,19 +978,20 @@ function* walkLane(
       stop,
       initialStop: stop,
       tp,
-      hold: cfg.hold,
+      hold,
       bar: i,
       peak: sig.side === "long" ? m.high[sig.base]![i]! : m.low[sig.base]![i]!,
       baseDist: dist,
     };
     const hit = barExit(sig.side, entry, m.high[sig.base]![i]!, m.low[sig.base]![i]!, stop, tp);
     if (hit) closeAt(i, hit.price, hit.reason);
+    else if (hold === 1) closeAt(i, m.close[pos.base]![i]!, "time");
     else updateTrail(pos, i);
   }
-  return summarizeLane(cfg, trades);
+  return summarizeLane(cfg, trades, rejected);
 }
 
-function summarizeLane(cfg: Config, trades: ClosedTrade[]): LaneBook {
+function summarizeLane(cfg: Config, trades: ClosedTrade[], entryRejects?: EntryRejects): LaneBook {
   const exitBars = trades.map((t) => t.exitBar);
   const prefixWin = [0];
   const prefixLoss = [0];
@@ -959,7 +999,58 @@ function summarizeLane(cfg: Config, trades: ClosedTrade[]): LaneBook {
     prefixWin.push(prefixWin[prefixWin.length - 1]! + (t.net > 0 ? t.net : 0));
     prefixLoss.push(prefixLoss[prefixLoss.length - 1]! + (t.net < 0 ? -t.net : 0));
   }
-  return { cfg, trades, exitBars, prefixWin, prefixLoss, posCounts: precomputePosCounts(trades.map((t) => t.net)) };
+  return { cfg, trades, exitBars, prefixWin, prefixLoss, posCounts: precomputePosCounts(trades.map((t) => t.net)), entryRejects };
+}
+
+export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, rule: EvidenceRule, quorum: number, from: number, directional: boolean, confirmN = 0) {
+  const blockHistory = directional ? {
+    long: lane.trades.filter(trade => trade.side === "long"),
+    short: lane.trades.filter(trade => trade.side === "short"),
+  } : null;
+  const incoming: ClosedTrade[] = [];
+  const passed: ClosedTrade[] = [];
+  let insufficient = 0;
+  let belowPf = 0;
+  const admitted: Record<Side, ClosedTrade[]> = { long: [], short: [] };
+  for (const stream of blockHistory ? Object.values(blockHistory) : [lane.trades]) {
+    const nets = stream.map(trade => trade.net);
+    const prefix = evidencePrefix(nets);
+    const counts = blockHistory ? precomputePosCounts(nets) : lane.posCounts;
+    for (const [closed, row] of stream.entries()) {
+      if (evidenceAt(prefix, closed, rule).ok && (counts[closed] ?? 0) >= quorum) admitted[row.side].push(row);
+    }
+  }
+  for (const rows of Object.values(admitted)) {
+    const prefix = evidencePrefix(rows.map(row => row.net));
+    const previousExec: number[] = [];
+    let priorCount = 0;
+    let gains = 0;
+    let losses = 0;
+    for (const [closed, row] of rows.entries()) {
+      const inRange = row.entryBar >= from;
+      if (!inRange && !confirmN) continue;
+      const result = positiveExecAt(prefix, closed, rule.lastPf, rule.autoPf ?? false, rule.autoMargin);
+      const warmup = confirmN > 0 && priorCount < confirmN;
+      const below = confirmN > 0 && !(gains > 0 && gains >=
+        effectiveMinPf(rule.lastPf, confirmN, rule.autoPf ?? false, rule.autoMargin) * losses);
+      if (inRange) {
+        incoming.push(row);
+        if ((!result.ok && result.reason === "insufficient") || (result.ok && warmup)) insufficient++;
+        else if (!result.ok || below) belowPf++;
+        else passed.push(row);
+      }
+      if (result.ok && confirmN) {
+        const slot = priorCount % confirmN;
+        const old = previousExec[slot] ?? 0;
+        gains += Math.max(0, row.net) - Math.max(0, old);
+        losses += Math.max(0, -row.net) - Math.max(0, -old);
+        previousExec[slot] = row.net;
+        priorCount++;
+      }
+    }
+  }
+  const chronological = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
+  return { incoming: incoming.sort(chronological), passed: passed.sort(chronological), insufficient, belowPf };
 }
 
 function countClosedBefore(exitBars: number[], bar: number): number {
@@ -1064,6 +1155,7 @@ interface RawSlice {
   fromBar: number;
   fitEnd: number;
   preEnd: number;
+  minPf: number;
 }
 
 const rawCache = new WeakMap<LaneBook, RawSlice>();
@@ -1090,7 +1182,8 @@ function rawOf(
     hit.hourNeed === hourNeed &&
     hit.fromBar === fromBar &&
     hit.fitEnd === fitEnd &&
-    hit.preEnd === preEnd
+    hit.preEnd === preEnd &&
+    hit.minPf === minPf0
   ) {
     return hit;
   }
@@ -1098,9 +1191,9 @@ function rawOf(
   const fit = sliceRows(lane, fromBar, fitEnd);
   const val = sliceRows(lane, fitEnd, preEnd);
   const recent = sliceRows(lane, mid, preEnd);
-  const fitS = statsOf(fit, equity0);
-  const valS = statsOf(val, equity0);
-  const recentS = statsOf(recent, equity0);
+  const fitS = statsOf(fit, equity0, true);
+  const valS = statsOf(val, equity0, true);
+  const recentS = statsOf(recent, equity0, true);
   const recentEdge = Math.max(minPf0, recentFloor);
   const valEdge = Math.max(lastFloor(minPf0), 1.1);
   let fail: RawSlice["fail"] = null;
@@ -1129,6 +1222,7 @@ function rawOf(
     fromBar,
     fitEnd,
     preEnd,
+    minPf: minPf0,
   };
   rawCache.set(lane, row);
   return row;
@@ -1258,7 +1352,7 @@ function fmtPf(pf: number): string {
   return pf.toFixed(2);
 }
 
-function statsOf(trades: { net: number; hour: number }[], equity0: number): SimStats {
+function statsOf(trades: { net: number; hour: number }[], equity0: number, exact = false): SimStats {
   let wins = 0;
   let losses = 0;
   let net = 0;
@@ -1289,11 +1383,11 @@ function statsOf(trades: { net: number; hour: number }[], equity0: number): SimS
     trades: trades.length,
     wins,
     losses,
-    pf: Number.isNaN(pf) ? pf : roundPf(pf),
-    net: round2(net),
+    pf: exact || Number.isNaN(pf) ? pf : roundPf(pf),
+    net: exact ? net : round2(net),
     winHours,
     hours: byHour.size,
-    maxDd: round2(maxDd),
+    maxDd: exact ? maxDd : round2(maxDd),
   };
 }
 
@@ -1709,7 +1803,10 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const taker = input.taker ?? input.feeRate ?? 0.00055;
   const maker = input.maker ?? taker;
   const slipOfFees = input.slipOfFees ?? 0.2;
-  const costRate = positionCostRate(taker, maker, slipOfFees);
+  const bookedCostRate = positionCostRate(taker, maker, slipOfFees);
+  const qualificationSlip = input.entryPolicy === "evidence" ? Math.max(slipOfFees, input.qualificationSlipOfFees ?? slipOfFees) : slipOfFees;
+  if (!Number.isFinite(qualificationSlip) || qualificationSlip > 1) throw new Error("Qualification slippage must be within 0–1 of fees.");
+  const costRate = positionCostRate(taker, maker, qualificationSlip);
   const notional = input.notional ?? 6000;
   const equity0 = input.equity ?? 10_000;
   const minPf0 = input.minPf ?? 1.15;
@@ -1726,7 +1823,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const shortGrid = uniqNums([...SHORT_GRID, shortN]);
   const lastGrid = uniqNums([...LAST_GRID, lastN]);
   const posGrid = uniqNums(input.posNeeds ?? POS_GRID.filter((quorum) => quorum >= posNeed0));
-  const all = configs(volumeScale, dynDefault, false, input.researchSignals, input.researchPositions);
+  const all = configs(volumeScale, dynDefault, false, input.researchSignals, input.researchPositions, input.autoHold, input.tightTpAtr, input.autoHoldLocal);
   const reject: Rejections = { thin: 0, pnl: 0, recent: 0, hours: 0, spike: 0, shut: 0 };
   const configuredEvidence = input.evidence ?? REPLAY_EVIDENCE;
   const evidenceRule = input.entryPolicy === "evidence" ? {
@@ -1735,15 +1832,22 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     lastPf: Math.max(minPf0, configuredEvidence.lastPf),
   } : null;
   const risk = evidenceRule && input.maxStopRate === undefined ? { ...input, maxStopRate: REPLAY_MAX_STOP_RATE } : input;
+  if (!Number.isInteger(input.execConfirmN ?? 0) || (input.execConfirmN ?? 0) < 0 || (input.execConfirmN ?? 0) > 24) {
+    throw new Error("Exec confirmation must be a window of 0–24 samples.");
+  }
+  const buffer = input.validationCostBuffer ?? 0;
+  if (!Number.isFinite(buffer) || buffer < 0 || buffer > .5) throw new Error("Validation cost buffer must be within 0–0.5 of fees.");
+  const extraCost = positionCostRate(taker, maker, qualificationSlip + buffer) - costRate;
   const coordinationFloor = (floor: number, n: number) =>
     effectiveMinPf(Math.max(minPf0, floor), n, evidenceRule?.autoPf ?? false, evidenceRule?.autoMargin);
   const lanes: LaneBook[] = [];
   const paused = new Map<number, Generator<LaneBook, LaneBook>>();
   for (const [index, cfg] of all.entries()) {
     if (evidenceRule) {
-      const walk = walkLane(m, cfg, costRate, notional, minDistMult, risk, undefined, preEnd);
-      lanes.push(walk.next().value);
-      paused.set(index, walk);
+      const walk = walkLane(m, cfg, costRate, notional, minDistMult, risk, undefined, preEnd, input.keepAll);
+      const history = walk.next().value;
+      lanes.push(history);
+      if (cfg.id === BASELINE_ID || !rawOf(history, fitEnd, preEnd, equity0, minPf0).fail) paused.set(index, walk);
     } else {
       lanes.push(simulateLane(m, cfg, costRate, notional, minDistMult, input));
     }
@@ -1768,32 +1872,58 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     if (evidenceRule) {
       const prefix = evidencePrefix(lane.trades.map((trade) => trade.net));
       const boundary = evidenceAt(prefix, lane.trades.length, evidenceRule);
-      const heldRows = raw.fail ? [] : lane.trades.filter((trade, closed) =>
+      const directionalEvidence = input.directionalBlock ? (["long", "short"] as const)
+        .filter(side => lane.cfg.side === "both" || lane.cfg.side === side)
+        .map(side => {
+          const nets = lane.trades.filter(trade => trade.side === side).map(trade => trade.net);
+          const result = evidenceAt(evidencePrefix(nets), nets.length, evidenceRule);
+          return { side, samples: nets.length, historyPf: result.historyPf, recentPf: result.recentPf };
+        }) : undefined;
+      const alignment = input.execAligned ?? 0;
+      const aligned = !raw.fail && (alignment || input.directionalBlock) ?
+        replayExecStage(lane, evidenceRule, posNeed0, fitEnd, input.directionalBlock ?? false, input.execConfirmN) : null;
+      const incomingRows = aligned?.incoming ?? (raw.fail ? [] : lane.trades.filter((trade, closed) =>
         trade.entryBar >= fitEnd &&
         evidenceAt(prefix, closed, evidenceRule).ok &&
-        (lane.posCounts[closed] ?? 0) >= posNeed0);
-      const val = statsOf(heldRows, equity0);
+        (lane.posCounts[closed] ?? 0) >= posNeed0));
+      const execRows = aligned?.passed;
+      const execVal = execRows ? statsOf(execRows, equity0, true) : null;
+      const useExec = Boolean(alignment && execVal && execVal.trades >= 4);
+      const rankedRows = useExec ? execRows! : incomingRows;
+      const val = useExec ? execVal! : statsOf(incomingRows, equity0, true);
+      const stress = extraCost > 0 && val.trades >= 4 ? statsOf(rankedRows.map(trade => ({
+        ...trade, net: trade.net - notional * extraCost,
+      })), equity0, true) : null;
       const held = Math.min(raw.recentPf, raw.valPf, raw.fitPf, val.pf);
-      const qualified = !raw.fail && val.trades >= 4 && val.net > 0 && val.winHours / val.hours >= 0.5 &&
-        clearsNeutral(held, coordinationFloor(1.25, val.trades));
+      const reason = raw.fail ?? (alignment >= 2 && !useExec ? "exec-validation-samples" :
+        val.trades < 4 ? "validation-samples" :
+        val.net <= 0 ? "validation-net" : val.winHours / val.hours < .5 ? "validation-hours" :
+        !clearsNeutral(held, coordinationFloor(1.25, val.trades)) ? "validation-pf" :
+        stress && !clearsNeutral(stress.pf, minPf0) ? "validation-cost-pf" : "qualified");
+      const qualified = reason === "qualified";
       block.set(li, {
         qualified,
-        reason: raw.fail ?? (qualified ? "qualified" : "gated-validation"),
-        historyPf: boundary.historyPf,
-        recentPf: boundary.recentPf,
+        reason,
+        entryRejects: lane.entryRejects,
+        execValidationTrades: execVal?.trades,
+        execValidationPf: execVal ? roundPf(execVal.pf) : undefined,
+        stressValidationPf: stress ? roundPf(stress.pf) : undefined,
+        directionalEvidence,
+        historyPf: directionalEvidence ? (directionalEvidence.length === 1 ? directionalEvidence[0]!.historyPf : null) : boundary.historyPf,
+        recentPf: directionalEvidence ? (directionalEvidence.length === 1 ? directionalEvidence[0]!.recentPf : null) : boundary.recentPf,
         validationTrades: val.trades,
-        validationPf: val.pf,
+        validationPf: roundPf(val.pf),
         forwardSignals: 0,
         forwardEvaluated: false,
       });
       if (!qualified && li !== baselineIndex) paused.delete(li);
       if (qualified) {
-        const score = pfOrderScore(Math.min(held, 1.8), val.trades, ratio) -
-          Math.log1p(val.maxDd / val.net);
+        const score = pfOrderScore(Math.min(held, stress?.pf ?? Infinity, 1.8), val.trades, ratio) -
+          Math.log1p(Math.max(val.maxDd / val.net, stress ? stress.maxDd / stress.net : 0)) - (alignment === 1 && !useExec ? .25 : 0);
         laneBest.set(li, {
           lane: li, score, loPf: held, recentPf: raw.recentPf, longN: evidenceRule.history,
           shortN: 0, lastN: evidenceRule.last, posNeed: posNeed0, minPf: evidenceRule.minPf,
-          fit: raw.fit, val: heldRows, evidenceRows: [],
+          fit: raw.fit, val: rankedRows, evidenceRows: [],
         });
         passed++;
       }
@@ -1843,30 +1973,11 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
       const candidate = laneBest.get(index);
       if (candidate) {
         lanes[index] = end;
-        const prefix = evidencePrefix(end.trades.map((trade) => trade.net));
-        const eligible = (closed: number) => evidenceAt(prefix, closed, evidenceRule).ok &&
-          (end.posCounts[closed] ?? 0) >= posNeed0;
-        const history = { long: [] as ClosedTrade[], short: [] as ClosedTrade[] };
-        for (const [closed, trade] of end.trades.entries()) {
-          if (eligible(closed)) history[trade.side].push(trade);
-        }
-        candidate.preExecRows = [];
-        candidate.evidenceRows = [];
-        candidate.execInsufficient = 0;
-        candidate.execBelowPf = 0;
-        for (const rows of Object.values(history)) {
-          const sample = evidencePrefix(rows.map(trade => trade.net));
-          // Lane trades are non-overlapping. Every earlier row closed before this entry.
-          for (const [closed, row] of rows.entries()) {
-            if (row.entryBar < preEnd) continue;
-            candidate.preExecRows.push(row);
-            const check = positiveExecAt(sample, closed, evidenceRule.lastPf,
-              evidenceRule.autoPf ?? false, evidenceRule.autoMargin);
-            if (check.ok) candidate.evidenceRows.push(row);
-            else if (check.reason === "insufficient") candidate.execInsufficient++;
-            else candidate.execBelowPf++;
-          }
-        }
+        const stage = replayExecStage(end, evidenceRule, posNeed0, preEnd, input.directionalBlock ?? false, input.execConfirmN);
+        candidate.preExecRows = stage.incoming;
+        candidate.evidenceRows = stage.passed;
+        candidate.execInsufficient = stage.insufficient;
+        candidate.execBelowPf = stage.belowPf;
         const status = block.get(index)!;
         status.forwardSignals = candidate.evidenceRows.length;
         if (input.keepAll) status.exec = statsOf(candidate.evidenceRows, equity0);
@@ -1877,20 +1988,23 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   }
   m.signals.clear();
   const baseFwd = baselineForwardLane.trades.filter((trade) => trade.entryBar >= preEnd);
-  const baseline = statsOf(baseFwd, equity0);
+  const bookCostDelta = costRate - bookedCostRate;
+  const baseline = statsOf(bookCostDelta === 0 ? baseFwd : baseFwd.map(trade => ({
+    ...trade, net: trade.net + notional * bookCostDelta,
+  })), equity0);
   const candidates = (input.entryPolicy === "validated" || evidenceRule ? 1 : grid) * all.length;
 
-  const famBest = new Map<string, GatePick>();
-  for (const cand of laneBest.values()) {
-    const cfg = lanes[cand.lane]!.cfg;
-    const prev = famBest.get(cfg.type);
-    if (!prev || cand.score > prev.score) famBest.set(cfg.type, cand);
+  const families = new Map<string, GatePick>();
+  for (const candidate of laneBest.values()) {
+    const type = lanes[candidate.lane]!.cfg.type;
+    const previous = families.get(type);
+    if (!previous || candidate.score > previous.score) families.set(type, candidate);
   }
-  const ranked = [...famBest.values()].sort((a, b) => b.score - a.score);
+  const ranked = [...families.values()].sort((a, b) => b.score - a.score);
   const portfolio: GatePick[] = [];
-  if (ranked[0] && clearsNeutral(ranked[0].loPf, coordinationFloor(1.3, ranked[0].val.length))) {
-    portfolio.push(ranked[0]);
-    const lead = ranked[0];
+  const lead = ranked[0];
+  if (lead && clearsNeutral(lead.loPf, coordinationFloor(1.3, lead.val.length))) {
+    portfolio.push(lead);
     const leadConfig = lanes[lead.lane]!.cfg;
     const second = ranked.slice(1).find((candidate) => {
       const config = lanes[candidate.lane]!.cfg;
@@ -1899,6 +2013,18 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         clearsNeutral(candidate.loPf, coordinationFloor(1.25, candidate.val.length));
     });
     if (second) portfolio.push(second);
+  }
+  for (const [index, item] of block.entries()) {
+    if (!item.qualified) continue;
+    const candidate = laneBest.get(index)!;
+    const cfg = lanes[index]!.cfg;
+    const leadCfg = lead && lanes[lead.lane]!.cfg;
+    item.coordination = portfolio.some(pick => pick.lane === index) ? "selected" :
+      !portfolio.length || !lead || !leadCfg ? "lead-pf" :
+      portfolio.some(pick => lanes[pick.lane]!.cfg.type === cfg.type) ? "family-already-selected" :
+      leadCfg.side !== "both" && leadCfg.side === cfg.side ? "direction-overlap" :
+      candidate.loPf < lead.loPf * .9 || !clearsNeutral(candidate.loPf, coordinationFloor(1.25, candidate.val.length)) ?
+        "partner-pf" : "lower-rank";
   }
   const best = portfolio[0] ?? null;
 
@@ -1914,7 +2040,11 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   if (best && portfolio.length) {
     const scales = sleeveScales(
       axisVol,
-      portfolio.map((c) => lanes[c.lane]!.cfg.volumeRatio),
+      portfolio.map((c) => {
+        const cfg = lanes[c.lane]!.cfg;
+        return input.tightTpEqualVolume && cfg.tpAtr <= (input.tightTpAtr ?? 2.2) ?
+          Math.max(cfg.volumeRatio, input.volumeRatio ?? 0.12) : cfg.volumeRatio;
+      }),
     );
     const totalScale = Math.max(1, scales.reduce((total, scale) => total + scale, 0));
     const fwd: DeskTrade[] = [];
@@ -2115,6 +2245,12 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const preFromTs = m.t[WARMUP]!;
   const preToTs = m.t[preEnd - 1]!;
   const fwdFromTs = m.t[preEnd]!;
+  // The conservative validation path stays fixed across fee scenarios. Charge the
+  // actual replay rate once on each allocated position, after its sleeve scale.
+  if (bookCostDelta !== 0 && evidenceRule) {
+    for (const trade of bookTrades) trade.net += trade.notional * bookCostDelta;
+    if (coordinated) coordinated = statsOf(bookTrades, equity0);
+  }
   const bookStats = statsOf(bookTrades, equity0);
   const byExit = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
   const incoming = [...laneBest.values()].flatMap(cand => cand.preExecRows ?? []).sort(byExit);
@@ -2159,7 +2295,8 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
       : `Windows are disjoint: long, then short, then last. Neutral profit factor is ${NEUTRAL_PF.toFixed(2)} (wins equal losses). A block at 1.00 is not a pass. The last block may sit under the full minimum, but not under ${lastFloor(minPf0).toFixed(2)}. The recent half of validation has to clear ${Math.max(minPf0, 1.35).toFixed(2)}, and the gated slice has to clear ${Math.max(minPf0, 1.25).toFixed(2)}. Among lanes that already clear that bar, more orders rank above a hotter book with only a few closes. A print hotter than 2.2 loses rank. Forward entries still have to pass the same blocks. Chosen L${gate?.longN ?? longN} / S${gate?.shortN ?? shortN} / N${gate?.lastN ?? lastN} / pos ${gate?.posNeed ?? posNeed0}.`,
     `Profit factor and order count share one score. The PF:orders ratio is ${ratio} (1–10, default 4). The score uses the worse of validation, the recent half, and the gated slice, and it caps the factor at 1.8 so a blow-off cannot outrank a busy book that is already well above 1. Axis volume is ${axisVol.toFixed(2)} and keeps at least 68% of a two-sleeve book. Signal families stay smaller.`,
     mtfNote,
-    `Round-trip cost is ${(costRate * 100).toFixed(3)}% with slippage at ${(slipOfFees * 100).toFixed(0)}% of those fees. Stop and target must clear ${minDistMult}× that cost. Stops above ${((risk.maxStopRate ?? 0.05) * 100).toFixed(2)}% of entry are skipped. Trailing updates apply to the next candle. If a bar hits both, the stop is the fill. The indication pack may lift a stop to that floor so a 1-minute bar is still allowed to trade.`,
+    `Replay holds use ${input.autoHold ? "independent candidate lanes" : "native lane durations"}, with a general cap of ${input.maxHoldBars || "none"} bars and a tight-target cap of ${input.tightTpHoldBars || "none"} bars. Additional validation slippage is ${(buffer * 100).toFixed(0)}% of fees.`,
+    `Booked round-trip cost is ${(bookedCostRate * 100).toFixed(3)}%. Qualification uses ${(costRate * 100).toFixed(3)}% round-trip costs. Stop and target must clear ${minDistMult}× that cost. Stops above ${((risk.maxStopRate ?? 0.05) * 100).toFixed(2)}% of entry are skipped. Trailing updates apply to the next candle. If a bar hits both, the stop is the fill. The indication pack may lift a stop to that floor so a 1-minute bar is still allowed to trade.`,
     evidenceRule
       ? `Execution evidence uses ${evidenceRule.history} older and ${evidenceRule.last} recent completed trades at PF ${evidenceRule.minPf} and ${evidenceRule.lastPf}. Selected lanes require four gated validation closes. The position quorum is ${posNeed0} of four. ${fitNote}`
       : best?.validated
