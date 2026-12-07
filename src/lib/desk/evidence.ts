@@ -1,7 +1,30 @@
 import { clearsNeutral, effectiveMinPf, pfBetween, prefixOf } from "./coords.ts";
 
+export interface StageLast {
+  base: number;
+  main: number;
+  real: number;
+  exec: number;
+}
+
+export const DISABLED_STAGE_LAST: StageLast = { base: 0, main: 0, real: 0, exec: 0 };
+
+export function negativeLastAt(prefix: EvidencePrefix, count: number, last: number, floor: number,
+  autoPf = false, autoMargin?: number) {
+  if (last === 0) return true;
+  const inversePf = pfBetween(prefix.loss, prefix.win, count - last, count);
+  return clearsNeutral(inversePf, effectiveMinPf(floor, last, autoPf, autoMargin));
+}
+
+export function negativeLastFilter<T>(rows: T[], net: (row: T) => number, last: number, rule: EvidenceRule) {
+  if (!last) return rows;
+  const prefix = evidencePrefix(rows.map(net));
+  return rows.filter((_, count) => negativeLastAt(prefix, count, last, rule.lastPf, rule.autoPf, rule.autoMargin));
+}
+
 export interface EvidenceRule {
   history: number;
+  short?: number;
   last: number;
   minPf: number;
   lastPf: number;
@@ -9,6 +32,7 @@ export interface EvidenceRule {
   autoMargin?: number;
 }
 
+export const BASE_SHORT_NS = [6, 9, 12] as const;
 export const EXEC_SHORT_N = 10;
 export const REPLAY_MAX_STOP_RATE = 0.03;
 export const DEFAULT_PREHISTORY_DAYS = 28;
@@ -37,18 +61,25 @@ export function evidencePrefix(nets: number[]): EvidencePrefix {
 
 export function evidenceAt(prefix: EvidencePrefix, count: number, rule: EvidenceRule) {
   const recent = count - rule.last;
-  const start = recent - rule.history;
-  const historyPf = pfBetween(prefix.win, prefix.loss, start, recent);
+  const shortN = rule.short ?? 0;
+  const olderEnd = recent - shortN;
+  const start = olderEnd - rule.history;
+  const historyPf = pfBetween(prefix.win, prefix.loss, start, olderEnd);
   const recentPf = pfBetween(prefix.win, prefix.loss, recent, count);
+  const shortPf = shortN ? pfBetween(prefix.win, prefix.loss, olderEnd, recent) : null;
   const mixed = start >= 0 && count < prefix.wins.length &&
-    prefix.wins[recent]! - prefix.wins[start]! >= 2 &&
-    prefix.losses[recent]! - prefix.losses[start]! >= 2 &&
+    prefix.wins[olderEnd]! - prefix.wins[start]! >= 2 &&
+    prefix.losses[olderEnd]! - prefix.losses[start]! >= 2 &&
     prefix.wins[count]! - prefix.wins[recent]! >= 2 &&
     prefix.losses[count]! - prefix.losses[recent]! >= 1;
   const olderFloor = effectiveMinPf(rule.minPf, rule.history, rule.autoPf ?? false, rule.autoMargin);
   const recentFloor = effectiveMinPf(rule.lastPf, rule.last, rule.autoPf ?? false, rule.autoMargin);
-  return { ok: mixed && clearsNeutral(historyPf, olderFloor) && clearsNeutral(recentPf, recentFloor),
-    historyPf, recentPf, olderFloor, recentFloor };
+  const shortFloor = effectiveMinPf(rule.lastPf, shortN, rule.autoPf ?? false, rule.autoMargin);
+  const shortOk = !shortN || (start >= 0 && count < prefix.wins.length &&
+    prefix.wins[recent]! - prefix.wins[olderEnd]! >= 2 &&
+    prefix.losses[recent]! - prefix.losses[olderEnd]! >= 1 && clearsNeutral(shortPf, shortFloor));
+  return { ok: mixed && shortOk && clearsNeutral(historyPf, olderFloor) && clearsNeutral(recentPf, recentFloor),
+    historyPf, recentPf, shortPf, olderFloor, recentFloor, shortFloor };
 }
 
 export function positiveExecAt(prefix: EvidencePrefix, count: number, floor: number,
@@ -61,13 +92,30 @@ export function positiveExecAt(prefix: EvidencePrefix, count: number, floor: num
   return { ok: passed, reason: passed ? "passed" : "min-pf", pf };
 }
 
-export function liveEvidence(nets: number[], minPf: number, windows: Pick<EvidenceRule, "history" | "last" | "autoPf"> = LIVE_EVIDENCE) {
+export function liveEvidence(nets: number[], minPf: number, windows: Pick<EvidenceRule, "history" | "short" | "last" | "autoPf"> = LIVE_EVIDENCE,
+  stageLast = DISABLED_STAGE_LAST) {
   if (!nets.every(Number.isFinite)) return false;
   const prefix = evidencePrefix(nets);
-  const ok = evidenceAt(prefix, nets.length, {
+  const rule = {
     ...windows,
     minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
     lastPf: Math.max(LIVE_EVIDENCE.lastPf, minPf),
-  }).ok;
-  return ok && positiveExecAt(prefix, nets.length, Math.max(minPf, LIVE_EVIDENCE.lastPf), windows.autoPf ?? false).ok;
+  };
+  const passesBase = (count: number) => evidenceAt(prefix, count, rule).ok &&
+    negativeLastAt(prefix, count, stageLast.base, rule.lastPf, rule.autoPf);
+  if (!passesBase(nets.length)) return false;
+  const execFloor = Math.max(minPf, LIVE_EVIDENCE.lastPf);
+  if (!rule.short) return positiveExecAt(prefix, nets.length, execFloor, windows.autoPf ?? false).ok;
+  // Include a sentinel for the current candidate without adding it to any window.
+  const current = nets.length;
+  const admitted: number[] = [];
+  for (let count = rule.history + rule.short + rule.last; count <= current; count++) {
+    if (passesBase(count)) admitted.push(count);
+  }
+  const main = negativeLastFilter(admitted, count => nets[count] ?? 0, stageLast.main, rule);
+  const real = negativeLastFilter(main, count => nets[count] ?? 0, stageLast.real, rule);
+  if (real.at(-1) !== current) return false;
+  const ready = evidencePrefix(real.slice(0, -1).map(count => nets[count]!));
+  return negativeLastAt(ready, real.length - 1, stageLast.exec, rule.lastPf, rule.autoPf) &&
+    positiveExecAt(ready, real.length - 1, execFloor, windows.autoPf ?? false).ok;
 }

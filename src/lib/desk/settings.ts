@@ -38,10 +38,14 @@ export const DEFAULT_SETTINGS: Settings = {
   axisVolume: 0.42,
   minDistMult: 2.5,
   longN: 20,
-  shortN: 12,
+  shortN: 9,
   lastN: 3,
   evidenceHistory: EVIDENCE_WINDOWS.history,
   evidenceLast: EVIDENCE_WINDOWS.last,
+  lastBaseN: 0,
+  lastMainN: 0,
+  lastRealN: 0,
+  lastExecN: 0,
   execShortN: EXEC_SHORT_N,
   blockPauseBars: 0,
   researchSignals: 0,
@@ -142,10 +146,13 @@ export function clampSettings(next: Settings): Settings {
   s.axisVolume = clamp(s.axisVolume, 0.2, 0.6);
   s.minDistMult = clamp(s.minDistMult, 1.2, 8);
   s.longN = snapStep(s.longN, 8, 48, 4);
-  s.shortN = snapStep(s.shortN, 4, 36, 4);
+  s.shortN = snapStep(s.shortN, 6, 12, 3);
   s.lastN = snapStep(s.lastN, 1, 6, 1);
   s.evidenceHistory = Math.round(clamp(s.evidenceHistory, 12, MAX_EVIDENCE_WINDOW));
   s.evidenceLast = Math.round(clamp(s.evidenceLast, 12, MAX_EVIDENCE_WINDOW));
+  for (const key of ["lastBaseN", "lastMainN", "lastRealN", "lastExecN"] as const) {
+    s[key] = Math.round(clamp(s[key], 0, 5));
+  }
   s.execShortN = EXEC_SHORT_N;
   s.autoPf = Math.round(clamp(s.autoPf, 0, 1));
   s.researchSignals = Math.round(clamp(s.researchSignals, 0, 1));
@@ -233,10 +240,14 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("cancelUnfilledS", "Cancel unfilled seconds", 1, 12, 1, 0, "Risk"),
   slider("maxSlippage", "Max slippage", 0.002, 0.04, 0.002, 3, "Risk"),
   slider("longN", "Long window", 8, 48, 4, 0, "Windows"),
-  slider("shortN", "Short window", 4, 36, 4, 0, "Windows"),
+  slider("shortN", "Axis short window", 6, 12, 3, 0, "Windows"),
   slider("lastN", "Last window", 1, 6, 1, 0, "Windows"),
   slider("evidenceHistory", "Evidence older closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
   slider("evidenceLast", "Evidence recent closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
+  slider("lastBaseN", "Base negative Last (0 off)", 0, 5, 1, 0, "Windows"),
+  slider("lastMainN", "Main negative Last (0 off)", 0, 5, 1, 0, "Windows"),
+  slider("lastRealN", "Real negative Last (0 off)", 0, 5, 1, 0, "Windows"),
+  slider("lastExecN", "Exec negative Last (0 off)", 0, 5, 1, 0, "Windows"),
   slider("autoPf", "Auto PF sample adjustment", 0, 1, 1, 0, "Windows"),
   slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),
   slider("researchPositions", "Experimental stop, target and trail grid", 0, 1, 1, 0, "Windows"),

@@ -187,6 +187,10 @@ test("evidence mode accounts for every lane and excludes 60-minute execution", (
   const report = runSim({ bases, series, intervalMin: 30, entryPolicy: "evidence", keepAll: true });
   assert.equal(report.lanes.length, report.processed);
   assert.ok(report.lanes.every((lane) => lane.block));
+  assert.deepEqual([...new Set(report.lanes.map(lane => lane.block?.baseShortN))].sort(), [12, 6, 9]);
+  const laneCounts = [6, 9, 12].map(n => report.lanes.filter(lane => lane.id.endsWith(`B-S${n}`)).length);
+  assert.deepEqual(laneCounts, Array(3).fill(report.processed / 3));
+  assert.ok(report.lanes.every(lane => !lane.id.includes("-both-")));
   assert.equal(report.lanes.filter((lane) => lane.block?.qualified).length, report.passed);
 });
 
@@ -218,4 +222,15 @@ test("chronological Exec validation keeps Block evidence independent and ignores
   assert.ok(full.passed.every(trade => trade.side === "long"));
   assert.deepEqual(full.passed.filter(trade => trade.exitBar < 160), prefix.passed);
   assert.equal(full.incoming.length, full.passed.length + full.insufficient + full.belowPf);
+  for (const stage of ["base", "main", "real", "exec"] as const) {
+    for (let last = 0; last <= 5; last++) {
+      const result = replayExecStage({ trades, posCounts: [] }, rule, 0, 0, true, 0, {
+        base: 0, main: 0, real: 0, exec: 0, [stage]: last,
+      });
+      const { base, main, real } = result.stageCounts;
+      assert.ok(base >= main && main >= real && real >= result.passed.length);
+      assert.ok(result.passed.every(trade => trade.side === "long"));
+      assert.equal(real, result.passed.length + result.insufficient + result.belowPf);
+    }
+  }
 });

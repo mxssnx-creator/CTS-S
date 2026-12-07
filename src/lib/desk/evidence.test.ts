@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { evidenceAt, evidencePrefix, liveEvidence, positiveExecAt, LIVE_EVIDENCE } from "./evidence.ts";
+import { BASE_SHORT_NS, DISABLED_STAGE_LAST, negativeLastAt, evidenceAt, evidencePrefix, liveEvidence, positiveExecAt, LIVE_EVIDENCE } from "./evidence.ts";
 
 const old = Array.from({ length: 8 }, () => [2, -1]).flat();
 const recent = Array.from({ length: 6 }, () => [2, -1]).flat();
@@ -53,4 +53,31 @@ test("signed eligibility still requires the separate ten-close Exec window after
   const nets = [...old, 3, 3, ...newestTen];
   assert.equal(evidenceAt(evidencePrefix(nets), nets.length, LIVE_EVIDENCE).ok, true);
   assert.equal(liveEvidence(nets, 1.15), false);
+});
+
+test("Base Short uses three disjoint windows and Exec requires ten admitted closes", () => {
+  for (const short of BASE_SHORT_NS) {
+    const shortNets = Array.from({ length: short }, (_, i) => i % 2 ? -1 : 2);
+    const raw = [...old, ...shortNets, ...recent];
+    const rule = { ...LIVE_EVIDENCE, short };
+    assert.equal(evidenceAt(evidencePrefix(raw), raw.length - 1, rule).ok, false);
+    assert.equal(evidenceAt(evidencePrefix(raw), raw.length, rule).ok, true);
+    assert.equal(evidenceAt(evidencePrefix([...old, ...shortNets.map(n => -n), ...recent]), raw.length, rule).ok, false);
+
+    const tape = Array.from({ length: raw.length + 10 }, (_, i) => i % 2 ? -1 : 2);
+    assert.equal(liveEvidence(tape.slice(1), 1.15, rule), false);
+    assert.equal(liveEvidence(tape, 1.15, rule), true);
+    assert.equal(liveEvidence(tape, 1.15, rule, { ...DISABLED_STAGE_LAST, main: 5, real: 5 }), false);
+  }
+});
+
+test("negative Last checks exactly each 0–5 window and handles zero as bypass", () => {
+  for (let n = 1; n <= 5; n++) {
+    const losses = evidencePrefix(Array(n).fill(-1));
+    const wins = evidencePrefix(Array(n).fill(1));
+    assert.equal(negativeLastAt(losses, n - 1, n, 1.15), false);
+    assert.equal(negativeLastAt(losses, n, n, 1.15), true);
+    assert.equal(negativeLastAt(wins, n, n, 1.15), false);
+  }
+  assert.equal(negativeLastAt(evidencePrefix([]), 0, 0, 1.15), true);
 });
