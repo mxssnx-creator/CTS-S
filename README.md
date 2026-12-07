@@ -25,3 +25,9 @@ The coordinated replay uses 120 symbols, 28 days of contiguous prehistory, and a
 Block qualifies each replay lane on completed prehistory. Failed lanes skip the forward simulation. Axis ranks the qualified families using held-out qualification data, then allocates forward trades. The reference baseline has its own forward path for comparison.
 
 The replay loader reports an incomplete 120-symbol roster when it cannot obtain the full requested contiguous window. The signed entry path continues to require scoped evidence from completed, verified paper trades. Simulated results do not seed signed-entry eligibility.
+
+### Experimental replay
+
+The optional signal pack includes directional-movement breakouts, RSI trend resets, PSAR and ADX confirmation, Bollinger re-entry and expansion, triangle breaks, BTC-relative residual fades, impulse failures, and efficiency pullbacks. These lanes evaluate closed candles only.
+
+The default initial stop cap in evidence replay is 3% of entry price. A tighter general stop setting still applies. The optional position sweep crosses ATR stops at 1.2, 1.8, and 2.4 with ATR targets at 2.2, 3.2, and 4.6. It compares no trail, fixed trail, three dynamic peak distances, a 2.5 ATR Chandelier, and a cost-adjusted break-even stop. Short, medium, and long lookbacks run at 8, 16, and 32 bars. These settings control replay research. They do not activate signed orders.

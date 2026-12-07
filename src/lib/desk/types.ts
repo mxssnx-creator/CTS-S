@@ -60,6 +60,8 @@ export interface Settings {
   execShortN: number;
   blockPauseBars: number;
   researchSignals: number;
+  researchPositions: number;
+  replayStopCap: number;
   autoPf: number;
   /** Max same-direction positions the axis will add. 1–8. */
   axisCont: number;
@@ -239,6 +241,7 @@ export interface SimLane {
     validationPf: number;
     forwardSignals: number;
     forwardEvaluated: boolean;
+    exec?: SimStats;
   };
 }
 

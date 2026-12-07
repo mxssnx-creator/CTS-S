@@ -643,7 +643,7 @@ function showPf(n: number | null | undefined): string {
   return n.toFixed(2);
 }
 
-const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "researchSignals", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
+const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "researchSignals", "researchPositions", "replayStopCap", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
 
 function SimPanel({
   sim,

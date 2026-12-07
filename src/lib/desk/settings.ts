@@ -1,4 +1,4 @@
-import { DEFAULT_PREHISTORY_DAYS, EVIDENCE_WINDOWS, EXEC_SHORT_N, MAX_EVIDENCE_WINDOW } from "./evidence";
+import { DEFAULT_PREHISTORY_DAYS, EVIDENCE_WINDOWS, EXEC_SHORT_N, MAX_EVIDENCE_WINDOW, REPLAY_MAX_STOP_RATE } from "./evidence";
 import type { Settings, VenueId } from "./types";
 import { positionCostRate, snapStep } from "./coords";
 import { RANK_LABELS } from "./universe";
@@ -45,6 +45,8 @@ export const DEFAULT_SETTINGS: Settings = {
   execShortN: EXEC_SHORT_N,
   blockPauseBars: 0,
   researchSignals: 0,
+  researchPositions: 0,
+  replayStopCap: REPLAY_MAX_STOP_RATE,
   autoPf: 0,
   axisCont: 5,
   axisPause: 3,
@@ -110,6 +112,8 @@ export function clampSettings(next: Settings): Settings {
   s.execShortN = EXEC_SHORT_N;
   s.autoPf = Math.round(clamp(s.autoPf, 0, 1));
   s.researchSignals = Math.round(clamp(s.researchSignals, 0, 1));
+  s.researchPositions = Math.round(clamp(s.researchPositions, 0, 1));
+  s.replayStopCap = clamp(s.replayStopCap, .01, .12);
   s.blockPauseBars = Math.round(clamp(s.blockPauseBars, 0, 60));
   s.axisCont = Math.round(clamp(s.axisCont, 1, 12));
   s.axisPause = Math.round(clamp(s.axisPause, 1, 12));
@@ -187,6 +191,8 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("evidenceLast", "Evidence recent closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
   slider("autoPf", "Auto PF sample adjustment", 0, 1, 1, 0, "Windows"),
   slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),
+  slider("researchPositions", "Experimental stop, target and trail grid", 0, 1, 1, 0, "Windows"),
+  slider("replayStopCap", "Replay initial stop cap", .01, .12, .005, 3, "Windows"),
   slider("blockPauseBars", "Replay loss pause bars", 0, 60, 1, 0, "Windows"),
   slider("posNeed", "Last 1–4 windows that must pass", 2, 4, 1, 0, "Windows"),
   slider("minPf", "Min profit factor", 1.01, 2.5, 0.01, 2, "Windows"),

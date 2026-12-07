@@ -249,3 +249,34 @@ export function packSideFromBars(bars: Bar[]): { side: Side; score: number; kind
   if (fifteen && fifteen === thirty) return { side: fifteen, score: 0.6, kind: "mtf 15+30" };
   return null;
 }
+
+/** Wilder directional movement. Each index uses only bars through that index. */
+export function directionalMovement(high: number[], low: number[], close: number[], period = 14) {
+  const adx = new Float64Array(close.length).fill(NaN);
+  const direction = new Int8Array(close.length);
+  if (!Number.isInteger(period) || period < 2) return { adx, direction };
+  let tr = 0;
+  let plus = 0;
+  let minus = 0;
+  let dx = 0;
+  for (let i = 1; i < close.length; i++) {
+    const up = high[i]! - high[i - 1]!;
+    const down = low[i - 1]! - low[i]!;
+    const range = Math.max(high[i]! - low[i]!, Math.abs(high[i]! - close[i - 1]!), Math.abs(low[i]! - close[i - 1]!));
+    const smoothing = i <= period ? 1 : (period - 1) / period;
+    tr = tr * smoothing + range;
+    plus = plus * smoothing + (up > down && up > 0 ? up : 0);
+    minus = minus * smoothing + (down > up && down > 0 ? down : 0);
+    if (i < period) continue;
+    direction[i] = Math.sign(plus - minus);
+    const total = plus + minus;
+    const value = tr > 0 && total > 0 ? 100 * Math.abs(plus - minus) / total : 0;
+    if (i < 2 * period) {
+      dx += value;
+      if (i === 2 * period - 1) adx[i] = dx / period;
+    } else {
+      adx[i] = (adx[i - 1]! * (period - 1) + value) / period;
+    }
+  }
+  return { adx, direction };
+}
