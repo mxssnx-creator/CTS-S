@@ -1,5 +1,5 @@
-import { clearsNeutral, effectiveMinPf, pfBetween } from "./coords.ts";
-import { BASE_SHORT_NS, LIVE_EVIDENCE, evidenceAt, evidencePrefix, negativeLastAt, positiveExecAt, type EvidenceRule, type StageLast } from "./evidence.ts";
+import { clearsNeutral, effectiveMinPf, profitFactorOf } from "./coords.ts";
+import { BASE_SHORT_NS, LIVE_EVIDENCE, evidenceAt, evidencePrefix, evidenceWindowPf, negativeLastAt, positiveExecAt, type EvidenceRule, type StageLast } from "./evidence.ts";
 
 export const AXIS_PREVIOUS = [0, 4, 6, 8, 10, 12] as const;
 export const BLOCK_COUNTS = [1, 2, 3, 4, 5, 6] as const;
@@ -37,8 +37,7 @@ export function projectAxis<T extends StageOutcome>(
     const key = `${realKey}/exec:last-${last.exec}:confirm-${options.confirm ?? 0}`;
     const main: T[] = [];
     let mainThin = 0;
-    const ownWin = [0];
-    const ownLoss = [0];
+    const own: number[] = [];
     for (const [index, row] of base.entries()) {
       if (index < Math.max(prev, last.main)) {
         if (options.include?.(row) ?? true) mainThin++;
@@ -47,12 +46,11 @@ export function projectAxis<T extends StageOutcome>(
       if (!negativeLastAt(parent, index, last.main, rule.lastPf, rule.autoPf, rule.autoMargin)) continue;
       const samples = main.length;
       const pf = samples >= prev
-        ? pfBetween(ownWin, ownLoss, samples - prev, samples)
-        : pfBetween(parent.win, parent.loss, index - prev, index);
+        ? profitFactorOf(own.slice(samples - prev))
+        : evidenceWindowPf(parent, index - prev, index);
       if (prev && !clearsNeutral(pf, effectiveMinPf(rule.lastPf, prev, rule.autoPf ?? false, rule.autoMargin))) continue;
       main.push(row);
-      ownWin.push(ownWin.at(-1)! + Math.max(0, row.net));
-      ownLoss.push(ownLoss.at(-1)! + Math.max(0, -row.net));
+      own.push(row.net);
     }
     const mainPrefix = evidencePrefix(main.map(row => row.net));
     let realThin = 0;
@@ -98,8 +96,7 @@ export function projectAxis<T extends StageOutcome>(
 function measuredPf(nets: readonly number[]) {
   const sample = nets.slice(-BLOCK_WINDOW);
   if (sample.length < BLOCK_MIN_SAMPLES) return null;
-  const prefix = evidencePrefix(sample);
-  return pfBetween(prefix.win, prefix.loss, 0, sample.length);
+  return profitFactorOf(sample);
 }
 
 export function evaluateBlockCounts(

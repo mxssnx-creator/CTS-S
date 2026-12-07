@@ -81,3 +81,18 @@ test("negative Last checks exactly each 0–5 window and handles zero as bypass"
   }
   assert.equal(negativeLastAt(evidencePrefix([]), 0, 0, 1.15), true);
 });
+
+
+test("unknown closes block only Last-N windows that contain them", () => {
+  const wins = [3, -1, 3, -1, 3, -1, 3, -1, 3, -1];
+  for (const unknown of [NaN, Infinity, -Infinity]) {
+    const prefix = evidencePrefix([unknown, ...wins]);
+    assert.deepEqual(positiveExecAt(prefix, 10, 1.15, false), { ok: false, reason: "unknown", pf: null });
+    assert.deepEqual(positiveExecAt(prefix, 11, 1.15, false), { ok: true, reason: "passed", pf: 3 });
+    const losses = evidencePrefix([-2, NaN, -2, -2]);
+    assert.equal(negativeLastAt(losses, 3, 2, 1.15), false);
+    assert.equal(negativeLastAt(losses, 4, 2, 1.15), true);
+    const arranged = evidencePrefix([3, -1, 3, -1, unknown, ...wins]);
+    assert.equal(evidenceAt(arranged, 15, { history: 5, short: 5, last: 5, minPf: 1.15, lastPf: 1.15 }).ok, false);
+  }
+});
