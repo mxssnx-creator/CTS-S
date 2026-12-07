@@ -57,13 +57,15 @@ export interface Settings {
   lastN: number;
   evidenceHistory: number;
   evidenceLast: number;
-  lastBaseN: number;
-  lastMainN: number;
-  lastRealN: number;
-  lastExecN: number;
+  stageMainLong: number;
+  stageMainShort: number;
+  stageRealLong: number;
+  stageRealShort: number;
+  stageExecLong: number;
   execShortN: number;
   blockPauseBars: number;
   researchSignals: number;
+  crossProjectSignals: number;
   researchPositions: number;
   replayStopCap: number;
   replayAutoHold: number;
@@ -232,21 +234,22 @@ export interface SimStats {
   maxDd: number;
 }
 
-export interface AxisStageStats {
-  prev: number;
+export interface StagePathStats {
+  key: string;
+  window: { long: number; short: number; last: number };
   side: Side;
-  mainThin: number;
-  realThin: number;
-  execThin: number;
-  confirmThin: number;
-  main: number;
   real: number;
   exec: number;
+  execThin: number;
   pf: number;
   reason: string;
 }
 
+type StageTally = { base: number; main: number; real: number; exec: number };
+
 export interface BlockCountStats {
+  paused: number;
+  modeledClosed: number;
   count: number;
   qualified: number;
   insufficient: number;
@@ -275,8 +278,16 @@ export interface SimLane {
     baseRequired?: number;
     baseValidationAdmissions?: number;
     forwardBaseAdmissions?: number;
-    axisValidation?: AxisStageStats[];
-    axisForward?: AxisStageStats[];
+    stageValidation?: StagePathStats[];
+    stageForward?: StagePathStats[];
+    stageEvaluated?: StageTally;
+    stageReached?: StageTally;
+    stageShortages?: StageTally;
+    stageValidationStats?: Record<keyof StageTally, SimStats>;
+    stageForwardStats?: Record<keyof StageTally, SimStats>;
+    forwardStageEvaluated?: StageTally;
+    forwardStageReached?: StageTally;
+    axisCoordination?: { sets: number; entries: number; qualifiedSets: number };
     blockValidation?: BlockCountStats[];
     blockForward?: BlockCountStats[];
     blockRelations?: { market: string; side: Side; rows: {

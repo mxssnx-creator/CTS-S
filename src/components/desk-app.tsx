@@ -662,7 +662,7 @@ function SimPanel({
     <section className="flex flex-col gap-3">
       <div className="rounded-lg border border-line bg-panel p-3 text-sm leading-relaxed">
         <p>
-          The replay evaluates 30-minute BingX candles with independent 6, 9, and 12-close Base Short windows per configuration and direction. Exec Short requires positive PF over 10 completed samples. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
+          The replay evaluates 30-minute BingX candles with disjoint Last-N windows and exact parent-to-child stage progression. Exec Short requires positive PF over 10 completed samples. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <button type="button" className="rounded border border-line px-3 py-1 text-xs"
@@ -810,13 +810,15 @@ function SimPanel({
                     {sim.exec && <td className="px-3 py-2">{l.block?.reason}
                       {l.block?.baseShortN ? ` · Base ≥${l.block.baseRequired} closes · ${l.block.baseValidationAdmissions} admissions` : ""}
                       {l.block?.coordination ? ` / ${l.block.coordination}` : ""}
-                      {l.block?.axisValidation?.length ? <details className="mt-1 whitespace-nowrap">
-                        <summary className="cursor-pointer">Axis and sample counts</summary>
+                      {l.block?.stageEvaluated ? <details className="mt-1 whitespace-nowrap">
+                        <summary className="cursor-pointer">Stage windows, Axis and Block</summary>
                         {l.block.samples && <p>Raw fit/validation/recent {l.block.samples.fit}/{l.block.samples.validation}/{l.block.samples.recent} (min {l.block.samples.rawRequired} each)</p>}
-                        {l.block.axisValidation.map(a => <p key={`${a.side}-${a.prev}`}>
-                          {a.side} Previous {a.prev} · Main {a.main} · Real {a.real} · Exec {a.exec} · {a.reason}
-                          {" · "}short on samples M/R/E/confirm {a.mainThin}/{a.realThin}/{a.execThin}/{a.confirmThin}
+                        {(["base", "main", "real", "exec"] as const).map(stage => <p key={stage}>
+                          {stage} · visited {l.block?.stageEvaluated?.[stage]} · admitted {l.block?.stageReached?.[stage]}
+                          {" · "}sample misses {l.block?.stageShortages?.[stage]}
+                          {" · "}validation PF {l.block?.stageValidationStats?.[stage] ? showPf(l.block.stageValidationStats[stage].pf) : "—"}
                         </p>)}
+                        {l.block.axisCoordination && <p>Axis · {l.block.axisCoordination.sets} coordinated sets · {l.block.axisCoordination.qualifiedSets} qualified</p>}
                         {l.block.blockForward?.map(b => <p key={b.count}>Block {b.count} · qualified {b.qualified} · insufficient {b.insufficient} · PF rejected {b.belowPf}</p>)}
                       </details> : null}
                     </td>}
