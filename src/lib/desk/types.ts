@@ -391,6 +391,8 @@ export interface ExecReplay {
 }
 
 export interface SimReport {
+  symbolCoverage?: { base: string; throughTs: number; lanes: number; qualified: number; candidates: number;
+    execInputs: number; execPassed: number; allocated: number }[];
   exec?: ExecReplay;
   intervalMin: number;
   fromTs: number;

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { floorToContract, hedgeLeg, orderIdFromText, bingxBookOf, readBingxBalance, bingxMarketOrder, settledBingxFill } from "./venues.server.ts";
+import { loadSwapHistory, loadTradeNames } from "./history.server.ts";
+import { BASES } from "./types.ts";
+import { replayHistoryBars } from "./evidence.ts";
 
 test("x02 is the default signed book and hedge legs match the open side", () => {
   assert.equal(bingxBookOf(1), "x02");
@@ -25,6 +28,73 @@ test("quantity floors to the contract step and precision", () => {
   assert.equal(floorToContract(0.0001, spec), 0.0001);
   assert.equal(floorToContract(0.00009, spec), 0);
   assert.equal(floorToContract(1.239, { step: 0.01, quantityPrecision: 2 }), 1.23);
+});
+
+test("the live roster starts all 120 open contracts before awaiting hourly ranks", async (t) => {
+  const enabled = Array.from({ length: 120 }, (_, i) => `TEST${i}`);
+  const unavailable = Array.from({ length: 120 }, (_, i) => `CLOSED${i}`);
+  let now = (Math.floor(Date.now() / 3_600_000) - 48) * 3_600_000;
+  t.mock.method(Date, "now", () => (now += 2_000));
+  let hourlyRequests = 0;
+  const fetched = [
+    ...unavailable.map(base => ({ symbol: `${base}-USDT`, quoteVolume: 10_000_000 })),
+    ...enabled.map(base => ({ symbol: `${base}-USDT`, quoteVolume: 5_000_000 })),
+  ];
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith("/contracts")) {
+      return Response.json({ code: 0, data: enabled.map(base => ({ symbol: `${base}-USDT`, status: 1 })) });
+    }
+    if (url.pathname.endsWith("/ticker")) return Response.json({ code: 0, data: fetched });
+    assert.ok(url.pathname.endsWith("/klines"));
+    assert.ok(enabled.includes(url.searchParams.get("symbol")!.slice(0, -5)));
+    hourlyRequests++;
+    const end = Number(url.searchParams.get("endTime"));
+    return Response.json({ code: 0, data: [end - 3_600_000, end].map(time => ({ time, open: 100, close: 101, high: 102, low: 99 })) });
+  });
+  let provisional: string[] = [];
+  const result = await loadTradeNames(120, "chg1h", "x02", names => {
+    assert.equal(hourlyRequests, 0);
+    provisional = names;
+  });
+  assert.ok("names" in result);
+  assert.deepEqual(provisional, enabled);
+  assert.deepEqual(result.names, enabled);
+  assert.equal(hourlyRequests, 120);
+  assert.deepEqual(await loadTradeNames(120, "chg1h", "x02"), result);
+  assert.equal(hourlyRequests, 120);
+});
+
+test("replay backfills beyond the hourly ranking pool when ranked names lack history", async (t) => {
+  const recent = Array.from({ length: 60 }, (_, i) => `RECENT${i}`);
+  const eligible = [...BASES, "RESERVE"];
+  const historyBars = replayHistoryBars(2, 1, 30);
+  let now = (Math.floor(Date.now() / 3_600_000) - 24) * 3_600_000;
+  t.mock.method(Date, "now", () => (now += 2_000));
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith("/ticker")) {
+      const ticker = (base: string, quoteVolume: number) => ({ symbol: `${base}-USDT`, quoteVolume });
+      return Response.json({ code: 0, data: [
+        ...recent.map(base => ticker(base, 5_000_000)),
+        ...eligible.map(base => ticker(base, 2_000_000)),
+      ] });
+    }
+    assert.ok(url.pathname.endsWith("/klines"));
+    const hourly = url.searchParams.get("interval") === "1h";
+    const base = url.searchParams.get("symbol")!.slice(0, -5);
+    const end = Number(url.searchParams.get("endTime"));
+    if (hourly) assert.notEqual(base, "RESERVE");
+    const count = hourly ? 2 : eligible.includes(base) ? historyBars : 0;
+    const data = Array.from({ length: count }, (_, i) => ({
+      time: end - (count - i - 1) * (hourly ? 3_600_000 : 1_800_000), open: 100, close: 101, high: 102, low: 99,
+    }));
+    return Response.json({ code: 0, data });
+  });
+  const result = await loadSwapHistory({ symbolCount: 9, rankMode: "chg1h", preHistoryDays: 2, forwardDays: 1, includePack: false });
+  assert.ok("bases" in result, "error" in result ? result.error : undefined);
+  assert.deepEqual(result.bases, eligible);
+  assert.ok(result.series.every(rows => rows.length === historyBars));
 });
 
 test("signed orders use settled executions instead of requested quantity or resting prices", () => {

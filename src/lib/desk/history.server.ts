@@ -9,6 +9,8 @@ const LIQUID = 60;
 const MIN_QUOTE = 1_000_000;
 const KLINE_PAGE_SIZE = 1440;
 let nextKlineAt = 0;
+let rankedHour = 0;
+const hourlyRanks = new Map<string, NonNullable<ReturnType<typeof hourStats>>>();
 
 export interface HistoryRequest {
   symbolCount?: number;
@@ -163,7 +165,8 @@ export async function loadHourCloses(base: Base): Promise<{ prev: number; last: 
   return { prev: prev.c, last: last.c };
 }
 
-async function liquidUniverse(mode: RankMode, count: number): Promise<{ rows: UniverseRow[]; note: string } | { error: string }> {
+async function liquidUniverse(mode: RankMode, count: number, contracts?: ReadonlySet<string>,
+  onCandidates?: (rows: UniverseRow[]) => void): Promise<{ rows: UniverseRow[]; reserve: UniverseRow[]; note: string } | { error: string }> {
   const res = await getText(`${BINGX}/openApi/swap/v2/quote/ticker`);
   if (!res.ok) return { error: `Ticker ${res.error}` };
   let payload: { code?: number; data?: unknown; msg?: string };
@@ -181,13 +184,14 @@ async function liquidUniverse(mode: RankMode, count: number): Promise<{ rows: Un
     if (!symbol.endsWith("-USDT")) return;
     const base = symbol.slice(0, -5);
     if (!/^[A-Z0-9]{2,15}$/.test(base)) return;
+    if (contracts && !contracts.has(base)) return;
     const quoteVol24h = num(rec.quoteVolume) ?? 0;
     const minimumQuote = count >= 60 ? Number.MIN_VALUE : MIN_QUOTE;
     if (quoteVol24h < minimumQuote && !BASES.includes(base as (typeof BASES)[number])) return;
     draft.push({ base, quoteVol24h, chg1h: 0, vol1h: 0, exchangeRank: index });
   });
   draft.sort((a, b) => b.quoteVol24h - a.quoteVol24h);
-  const forced = new Set<string>(BASES);
+  const forced = new Set<string>(BASES.filter(base => !contracts || contracts.has(base)));
   const probe: UniverseRow[] = [];
   const seen = new Set<string>();
   for (const row of draft) {
@@ -196,24 +200,34 @@ async function liquidUniverse(mode: RankMode, count: number): Promise<{ rows: Un
     seen.add(row.base);
     probe.push(row);
   }
-  for (const base of BASES) {
+  for (const base of forced) {
     if (seen.has(base)) continue;
     probe.push({ base, quoteVol24h: 0, chg1h: 0, vol1h: 0, exchangeRank: 10_000 });
+    seen.add(base);
   }
   if (mode === "chg1h" || mode === "vol1h") {
     const hour = 3_600_000;
     const cutoff = Math.floor(Date.now() / hour) * hour;
+    if (cutoff > rankedHour) {
+      hourlyRanks.clear();
+      rankedHour = cutoff;
+    }
+    if (probe.some(row => !hourlyRanks.has(row.base))) onCandidates?.(probe);
     await mapPool(probe, 8, async (row) => {
-      const got = await page(row.base, "1h", 3, cutoff - hour);
-      if ("error" in got) return;
-      const closed = got.filter((bar) => bar.t < cutoff).sort((a, b) => a.t - b.t);
-      const stats = hourStats(closed);
+      let stats = cutoff === rankedHour ? hourlyRanks.get(row.base) : undefined;
+      if (!stats) {
+        const got = await page(row.base, "1h", 3, cutoff - hour);
+        if ("error" in got) return;
+        const closed = got.filter(bar => bar.t < cutoff).sort((a, b) => a.t - b.t);
+        stats = hourStats(closed) ?? undefined;
+        if (stats && cutoff === rankedHour) hourlyRanks.set(row.base, stats);
+      }
       if (!stats) return;
       row.chg1h = stats.chg1h;
       row.vol1h = stats.vol1h;
     });
   }
-  return { rows: probe, note: `${probe.length} liquid USDT swaps` };
+  return { rows: probe, reserve: draft.filter(row => !seen.has(row.base)), note: `${probe.length} ranked USDT swaps` };
 }
 
 /** Ranked names for the live scan. Open x02 contracts fill the list; majors always stay. */
@@ -221,21 +235,17 @@ export async function loadTradeNames(
   count: number,
   mode: RankMode,
   book: import("./venues.server.ts").BingxBook = "x02",
+  onCandidates?: (names: string[]) => void,
 ): Promise<{ names: string[]; note: string } | { error: string }> {
-  const universe = await liquidUniverse(mode, count);
-  if ("error" in universe) return universe;
-  let rows = universe.rows;
-  let forced: readonly Base[] = BASES;
   const { bingxOpenBases } = await import("./venues.server.ts");
   const open = await bingxOpenBases(book);
-  if ("error" in open) {
-    if (book === "prod") return open;
-  } else {
-    forced = BASES.filter((base) => open.bases.has(base));
-    rows = rows.filter((row) => open.bases.has(row.base));
-  }
-  const names = selectBases(rows, mode, count, forced);
-  return { names, note: `${universe.note} · ${names.length} selected` };
+  if ("error" in open) return open;
+  const forced = BASES.filter(base => open.bases.has(base));
+  const universe = await liquidUniverse(mode, count, open.bases,
+    rows => onCandidates?.(selectBases(rows, "vol24h", count, forced)));
+  if ("error" in universe) return universe;
+  const names = selectBases(universe.rows, mode, count, forced);
+  return { names, note: `${universe.note} · ${names.length}/${count} open contracts selected` };
 }
 
 interface Cache {
@@ -280,8 +290,10 @@ export async function loadSwapHistory(req: HistoryRequest = {}): Promise<History
 async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: number, preHistoryDays: number, cutoff: number, includePack: boolean): Promise<HistoryResult> {
   const universe = await liquidUniverse(mode, count);
   if ("error" in universe) return universe;
-  const wide = count >= 60;
-  const ranked = selectBases(universe.rows, mode, wide ? universe.rows.length + BASES.length : count);
+  const ranked = [
+    ...selectBases(universe.rows, mode, universe.rows.length + BASES.length),
+    ...selectBases(universe.reserve, "vol24h", universe.reserve.length, []),
+  ];
   const ok: { base: string; rows: Candle[] }[] = [];
   const failed: string[] = [];
   const span = 30 * 60_000;
@@ -307,11 +319,10 @@ async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: numb
       ok.push({ base, rows: window });
     }
   }
-  if (wide && ok.length !== count) return { error: `Only ${ok.length} of ${count} symbols had continuous replay history. ${failed.slice(0, 8).join(" · ")}` };
+  if (ok.length !== count) return { error: `Only ${ok.length} of ${count} symbols had continuous replay history. ${failed.slice(0, 8).join(" · ")}` };
   if (!ok.some((r) => r.base === "BTC") || !ok.some((r) => r.base === "ETH")) {
     return { error: failed.join(" · ") || "Candle history unavailable." };
   }
-  if (ok.length < 6) return { error: `Only ${ok.length} symbols had continuous replay history. ${failed.slice(0, 8).join(" · ")}` };
   const aligned = { bases: ok.map((row) => row.base), series: ok.map((row) => row.rows) };
   const rank = `${rankLabel(mode)} · ${aligned.bases.length} of ${count} symbols · forced ${BASES.join(" ")} stay · extras follow ${rankLabel(mode)}`;
   if (!includePack) return { ...aligned, intervalMin: 30, rank };

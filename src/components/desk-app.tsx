@@ -712,6 +712,22 @@ function SimPanel({
               {" · "}{sim.exec.insufficient} lacked samples · {sim.exec.belowPf} failed PF · {sim.exec.overlap} overlapped
             </p>
           )}
+          {sim.symbolCoverage && (
+            <details className="rounded-lg border border-line bg-panel px-3 py-2 text-xs">
+              <summary className="cursor-pointer">Symbol coverage · {sim.symbolCoverage.length} processed</summary>
+              <div className="mt-2 max-h-80 overflow-auto">
+                <table className="w-full text-left">
+                  <thead><tr><th>Market</th><th>Sets tested</th><th>Exec inputs</th><th>Exec passed</th><th>Allocated</th></tr></thead>
+                  <tbody>
+                    {sim.symbolCoverage.map(row => (
+                      <tr key={row.base}><td>{row.base}</td><td>{row.lanes}</td>
+                        <td>{row.execInputs}</td><td>{row.execPassed}</td><td>{row.allocated}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
           <div className="h-36 rounded-lg border border-line bg-panel p-2">
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart data={sim.equity}>

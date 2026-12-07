@@ -163,7 +163,6 @@ interface Desk {
   lastKline: number;
   lastBybit: number;
   lastSample: number;
-  seen: Set<string>;
   firstFillDay: string;
   lock: boolean;
   executionEvidence: Map<string, { ts: number; net: number }[]>;
@@ -251,7 +250,6 @@ function createDesk(): Desk {
     lastKline: 0,
     lastBybit: 0,
     lastSample: 0,
-    seen: new Set(),
     firstFillDay: "",
     lock: false,
     executionEvidence: new Map(),
@@ -404,7 +402,7 @@ function heal(d: Desk) {
   if (!d.scanStatus) d.scanStatus = new Map();
   if (!d.ideaAt) d.ideaAt = {};
   if (!d.axisPauseBySet) d.axisPauseBySet = new Map();
-  if (!Array.isArray(d.names) || d.names.length < BASES.length) d.names = [...BASES];
+  if (!Array.isArray(d.names)) d.names = [...BASES];
   if (!Number.isFinite(d.namesAt)) d.namesAt = 0;
   if (!Number.isFinite(d.nameWant)) d.nameWant = 0;
 }
@@ -521,11 +519,13 @@ async function tick() {
     if (now - d.lastBybit > 30_000) void refreshBybit(d);
     await managePositions(d);
     const batch = Math.max(1, d.settings.batchSize);
-    const names = d.names.length ? d.names : [...BASES];
-    const bases = nextScanBatch(d.scanQueue, names, batch);
-    await Promise.all(bases.map((base) => pollTape(d, "bingx", base)));
+    const bases = nextScanBatch(d.scanQueue, d.names, batch);
+    const tapeResults = await Promise.allSettled(bases.map((base) => pollTape(d, "bingx", base)));
+    tapeResults.forEach((result, index) => {
+      if (result.status === "rejected") log(d, `ERROR ${bases[index]} trade tape refresh`, "down");
+    });
     if (d.bybit.ok && !d.bingx.ok) {
-      await Promise.all(bases.filter((base) => markPx(d, "bybit", base) !== null).map((base) => pollTape(d, "bybit", base)));
+      await Promise.allSettled(bases.filter((base) => markPx(d, "bybit", base) !== null).map(base => pollTape(d, "bybit", base)));
     }
     for (const base of bases) {
       if (!d.names.includes(base)) continue;
@@ -534,6 +534,7 @@ async function tick() {
       } catch (err) {
         const reason = err instanceof Error ? err.message : "evaluation failed";
         d.scanStatus.set(base, { state: "error", reason, ts: Date.now() });
+        d.evaluatedNames.delete(base);
         log(d, `ERROR ${base} evaluation ${reason}`, "down");
       }
     }
@@ -573,11 +574,27 @@ async function refreshNames(d: Desk) {
   d.namesPending = true;
   const settings = d.settings;
   d.nameWant = settings.symbolCount;
+  const current = () => d.settings.symbolCount === settings.symbolCount &&
+    d.settings.rankMode === settings.rankMode && d.settings.bingxEnv === settings.bingxEnv;
+  const installNames = (names: Base[]) => {
+    const active = new Set(names);
+    if (names.some(name => !d.names.includes(name))) d.lastTicker = 0;
+    d.scanQueue = syncScanQueue(d.scanQueue, d.names, names);
+    d.names = names;
+    for (const base of d.scanStatus.keys()) if (!active.has(base)) d.scanStatus.delete(base);
+    for (const base of Object.keys(d.minutes)) if (!active.has(base)) delete d.minutes[base];
+    d.evaluatedNames = new Set(names.filter(name => d.evaluatedNames.has(name)));
+  };
   try {
     const { loadTradeNames } = await import("./history.server");
     const { rankModeOf } = await import("./universe");
-    const got = await loadTradeNames(settings.symbolCount, rankModeOf(settings.rankMode), bingxBookOf(settings.bingxEnv));
-    if (d.settings.symbolCount !== settings.symbolCount || d.settings.rankMode !== settings.rankMode || d.settings.bingxEnv !== settings.bingxEnv) {
+    const got = await loadTradeNames(settings.symbolCount, rankModeOf(settings.rankMode), bingxBookOf(settings.bingxEnv), names => {
+      if (current() && names.length > d.names.length) {
+        installNames(names);
+        log(d, `UNIVERSE ${names.length}/${settings.symbolCount} · scanning while hourly ranks load`);
+      }
+    });
+    if (!current()) {
       d.namesAt = 0;
       return;
     }
@@ -586,13 +603,10 @@ async function refreshNames(d: Desk) {
       return;
     }
     const prev = d.names.join(",");
-    d.scanQueue = syncScanQueue(d.scanQueue, d.names, got.names);
-    d.names = got.names;
-    const active = new Set(got.names);
-    for (const base of d.scanStatus.keys()) if (!active.has(base)) d.scanStatus.delete(base);
-    for (const base of Object.keys(d.minutes)) if (!active.has(base)) delete d.minutes[base];
-    d.evaluatedNames = new Set(got.names.filter((name) => d.evaluatedNames.has(name)));
-    if (d.names.join(",") !== prev) log(d, `UNIVERSE ${d.names.length} · ${got.note}`);
+    installNames(got.names);
+    if (d.names.join(",") !== prev || got.names.length !== settings.symbolCount) {
+      log(d, `UNIVERSE ${got.note}`, got.names.length === settings.symbolCount ? "info" : "warn");
+    }
   } catch (err) {
     log(d, `UNIVERSE ${err instanceof Error ? err.message : "unknown"}`, "down");
   } finally {
@@ -677,15 +691,17 @@ async function pollTape(d: Desk, venue: VenueId, base: Base) {
   }
   const k = keyOf(venue, base);
   const buf = d.prints[k] ?? [];
+  const identity = (trade: TradePrint) => `${trade.ts}:${trade.price}:${trade.qty}:${trade.buy}`;
+  const seen = new Set(buf.map(identity));
   for (const t of r.trades) {
-    const id = `${k}:${t.ts}:${t.price}:${t.qty}`;
-    if (d.seen.has(id)) continue;
-    d.seen.add(id);
+    const id = identity(t);
+    if (seen.has(id)) continue;
+    seen.add(id);
     buf.push(t);
   }
+  buf.sort((a, b) => a.ts - b.ts);
   if (buf.length > 240) buf.splice(0, buf.length - 240);
   d.prints[k] = buf;
-  if (d.seen.size > 5000) d.seen.clear();
 }
 
 function tapeLean(prints: TradePrint[]): { lean: "long" | "short" | "neutral"; p: number | null; echo: number; whales: number; lambda: number; mu: number } {
@@ -1754,6 +1770,7 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
       const sim = await runSimAsync({
         ...hist,
         entryPolicy: "evidence",
+        symbolScoped: true,
         baseShortNs: BASE_SHORT_NS,
         stageWindows: stageGridOf(s),
         evidence: { ...REPLAY_EVIDENCE, history: s.evidenceHistory, last: s.evidenceLast, autoPf: s.autoPf === 1 },
