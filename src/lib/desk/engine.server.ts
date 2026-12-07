@@ -1760,6 +1760,8 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
         blockPauseBars: s.blockPauseBars,
         researchSignals: s.researchSignals === 1,
         crossProjectSignals: s.crossProjectSignals === 1,
+        positionRanges: (["Micro", "Minimal", "Short"] as const).filter(range => s[`replay${range}`] === 1),
+        includeWeakConfigs: s.replayIncludeWeak === 1,
         researchPositions: s.researchPositions === 1,
         autoHold: s.replayAutoHold > 0,
         autoHoldLocal: s.replayAutoHold === 2,

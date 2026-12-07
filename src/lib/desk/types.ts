@@ -66,6 +66,10 @@ export interface Settings {
   blockPauseBars: number;
   researchSignals: number;
   crossProjectSignals: number;
+  replayMicro: number;
+  replayMinimal: number;
+  replayShort: number;
+  replayIncludeWeak: number;
   researchPositions: number;
   replayStopCap: number;
   replayAutoHold: number;
@@ -247,6 +251,18 @@ export interface StagePathStats {
 
 type StageTally = { base: number; main: number; real: number; exec: number };
 
+export interface StageWindowAudit {
+  stage: keyof StageTally;
+  window: { long: number; short: number; last: number };
+  evaluated: number;
+  reached: number;
+  thin: number;
+  inputs: number;
+  stats: SimStats;
+  gains: number;
+  losses: number;
+}
+
 export interface BlockCountStats {
   paused: number;
   modeledClosed: number;
@@ -259,6 +275,7 @@ export interface BlockCountStats {
 export interface SimLane {
   id: string;
   type: string;
+  range?: "Micro" | "Minimal" | "Short";
   preTrades: number;
   prePf: number;
   preNet: number;
@@ -278,6 +295,8 @@ export interface SimLane {
     baseRequired?: number;
     baseValidationAdmissions?: number;
     forwardBaseAdmissions?: number;
+    validationWindows?: StageWindowAudit[];
+    forwardWindows?: StageWindowAudit[];
     stageValidation?: StagePathStats[];
     stageForward?: StagePathStats[];
     stageEvaluated?: StageTally;
@@ -362,6 +381,7 @@ export interface SimGate {
 
 export interface ExecReplay {
   shortN: number;
+  shortWindows: number[];
   qualifiedLanes: number;
   incomingLanes: number;
   incoming: SimStats;
@@ -382,6 +402,7 @@ export interface SimReport {
   bars: number;
   bases: string[];
   candidates: number;
+  excludedProfiles?: string[];
   passed: number;
   /** Configs that were walked as their own lane. */
   processed: number;
