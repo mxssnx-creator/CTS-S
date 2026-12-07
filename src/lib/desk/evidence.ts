@@ -33,7 +33,7 @@ export interface EvidenceRule {
 }
 
 export const BASE_SHORT_NS = [6, 9, 12] as const;
-export const EXEC_SHORT_N = 10;
+export const EXEC_SHORT_N = 20;
 export const REPLAY_MAX_STOP_RATE = 0.03;
 export const DEFAULT_PREHISTORY_DAYS = 56;
 export const MAX_PREHISTORY_DAYS = 90;
@@ -124,8 +124,10 @@ export function liveEvidence(nets: number[], minPf: number, windows: Pick<Eviden
   const passesBase = (count: number) => evidenceAt(prefix, count, rule).ok &&
     negativeLastAt(prefix, count, stageLast.base, rule.lastPf, rule.autoPf);
   if (!passesBase(nets.length)) return false;
-  const execFloor = Math.max(minPf, LIVE_EVIDENCE.lastPf);
-  if (!rule.short) return positiveExecAt(prefix, nets.length, execFloor, windows.autoPf ?? false).ok;
+  const passesExec = (samples: EvidencePrefix, count: number) =>
+    negativeLastAt(samples, count, stageLast.exec, rule.lastPf, rule.autoPf) &&
+    positiveExecAt(samples, count - stageLast.exec, rule.lastPf, rule.autoPf ?? false).ok;
+  if (!rule.short) return passesExec(prefix, nets.length);
   // Include a sentinel for the current candidate without adding it to any window.
   const current = nets.length;
   const admitted: number[] = [];
@@ -136,6 +138,5 @@ export function liveEvidence(nets: number[], minPf: number, windows: Pick<Eviden
   const real = negativeLastFilter(main, count => nets[count] ?? 0, stageLast.real, rule);
   if (real.at(-1) !== current) return false;
   const ready = evidencePrefix(real.slice(0, -1).map(count => nets[count]!));
-  return negativeLastAt(ready, real.length - 1, stageLast.exec, rule.lastPf, rule.autoPf) &&
-    positiveExecAt(ready, real.length - 1, execFloor, windows.autoPf ?? false).ok;
+  return passesExec(ready, real.length - 1);
 }

@@ -224,17 +224,17 @@ test("automatic hold creates distinct lane variants and a one-bar cap closes on 
 test("chronological Exec validation keeps Block evidence independent and ignores later fills", async () => {
   const { replayExecStage } = await import("./sim.ts");
   const rule = { history: 4, last: 4, minPf: 1.15, lastPf: 1.15 };
-  const trades = Array.from({ length: 150 }, (_, i) => ({
+  const trades = Array.from({ length: 200 }, (_, i) => ({
     entryBar: 2 * i, exitBar: 2 * i + 1, base: 0,
     side: i % 2 === 0 ? "long" as const : "short" as const,
     net: i % 2 === 0 ? (i % 4 === 0 ? 3 : -1) : (i % 4 === 1 ? -3 : 1),
     hour: i, reason: "time", stopRate: 0.01, targetRate: 0.02,
   }));
-  const prefix = replayExecStage({ trades: trades.slice(0, 80), posCounts: [] }, rule, 0, 0, true, 4);
+  const prefix = replayExecStage({ trades: trades.slice(0, 120), posCounts: [] }, rule, 0, 0, true, 4);
   const full = replayExecStage({ trades, posCounts: [] }, rule, 0, 0, true, 4);
   assert.ok(prefix.passed.length > 10);
   assert.ok(full.passed.every(trade => trade.side === "long"));
-  assert.deepEqual(full.passed.filter(trade => trade.exitBar < 160), prefix.passed);
+  assert.deepEqual(full.passed.filter(trade => trade.exitBar < 240), prefix.passed);
   assert.equal(full.incoming.length, full.passed.length + full.insufficient + full.belowPf);
   for (const stage of ["base", "main", "real", "exec"] as const) {
     for (let last = 0; last <= 5; last++) {
@@ -266,15 +266,15 @@ test("Stage windows spawn exact children and Axis cannot change their admissions
     if (lane.parentKey === "BTC:long:cfg-A") continue;
     assert.ok(lane.rows.every(row => lanes.get(lane.parentKey)?.rows.includes(row)), key);
   }
-  const eligible = [...lanes.entries()].find(([key]) => key.endsWith("/exec:0:10:0"))!;
+  const eligible = [...lanes.entries()].find(([key]) => key.endsWith("/exec:0:20:0"))!;
   const before = eligible[1].rows.slice();
   assert.ok(coordinateAxis(eligible[1].rows, eligible[0], rule, AXIS_PREVIOUS).some(row => row.prev === 4));
   assert.deepEqual(eligible[1].rows, before);
   const fixed = stageGrid([6], [16], last);
   const qualifies = (n: number) => liveStageEvidence(parent.slice(0, n).map(row => row.net), "BTC:long:cfg-A",
     rule, 1.15, fixed).some(stage => stage.stage === "exec" && stage.eligible);
-  assert.equal(qualifies(31), false);
-  assert.equal(qualifies(32), true);
+  assert.equal(qualifies(41), false);
+  assert.equal(qualifies(42), true);
 });
 
 test("Block Counts have scoped keys and only their own mature history can replace the matching parent", async () => {
@@ -292,12 +292,12 @@ test("Block Counts have scoped keys and only their own mature history can replac
     .every(row => row.state === "insufficient" && states.every(other => other.key !== row.key)), true);
 });
 
-test("Exec Short uses ten closes before its separate negative Last window", async () => {
+test("Exec Short uses twenty closes before its separate negative Last window", async () => {
   const { stageGrid, stageProgress } = await import("./stage-tree.ts");
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const last = { base: 0, main: 0, real: 0, exec: 1 };
   const grid = stageGrid([0], [0], last);
-  const rows = [...Array.from({ length: 10 }, (_, i) => i % 2 ? -1 : 2), -8, 999].map(net => ({ net }));
+  const rows = [...Array.from({ length: 20 }, (_, i) => i % 2 ? -1 : 2), -40, 999].map(net => ({ net }));
   const exec: number[] = [];
   stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
     if (lane.stage === "exec") exec.push(...lane.rows.map(row => row.net));
@@ -310,27 +310,30 @@ test("stage lineage retains unknown positions and resumes once the exact decisio
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const last = { base: 0, main: 0, real: 0, exec: 0 };
   const grid = stageGrid([0], [0], last);
-  const rows = [NaN, ...Array.from({ length: 11 }, (_, i) => i % 2 ? -1 : 3)].map((net, index) => ({ net, index }));
+  const rows = [NaN, ...Array.from({ length: 21 }, (_, i) => i % 2 ? -1 : 3)].map((net, index) => ({ net, index }));
   const exec: number[] = [];
   stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
     if (lane.stage === "exec") exec.push(...lane.rows.map(row => row.index));
   } });
-  assert.deepEqual(exec, [11]);
+  assert.deepEqual(exec, [21]);
 });
 
-test("Exec Short 10, 15, and 20 evaluate every negative Last window independently", async () => {
-  const { EXEC_SHORT_NS, NEGATIVE_LAST_NS, stageGrid, stageProgress } = await import("./stage-tree.ts");
+test("Exec defaults to Short 20 and research Short lengths remain independent of Last", async () => {
+  const { NEGATIVE_LAST_NS, stageGrid, stageProgress } = await import("./stage-tree.ts");
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const last = { base: 0, main: 0, real: 0, exec: 0 };
   const grid = stageGrid([0], [0], last);
+  assert.deepEqual(stageGrid().exec, { long: [0], short: [20], last: NEGATIVE_LAST_NS });
+  const shortWindows = [20, 25, 30, 35, 40];
+  grid.exec.short = shortWindows;
   grid.exec.last = NEGATIVE_LAST_NS;
   const rows = Array.from({ length: 60 }, (_, i) => ({ index: i, net: i % 2 ? -1 : 3 }));
   const exec = new Map<string, number[]>();
   const result = stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
     if (lane.stage === "exec") exec.set(`${lane.window.short}/${lane.window.last}`, lane.rows.map(row => row.index));
   } });
-  assert.equal(result.evaluated.exec, 18);
-  for (const short of EXEC_SHORT_NS) for (const last of NEGATIVE_LAST_NS) {
+  assert.equal(result.evaluated.exec, 30);
+  for (const short of shortWindows) for (const last of NEGATIVE_LAST_NS) {
     const actual = exec.get(`${short}/${last}`)!;
     assert.ok(actual.every(index => index >= short + last));
     if (last === 0) assert.equal(actual[0], short);
