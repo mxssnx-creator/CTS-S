@@ -189,3 +189,33 @@ test("evidence mode accounts for every lane and excludes 60-minute execution", (
   assert.ok(report.lanes.every((lane) => lane.block));
   assert.equal(report.lanes.filter((lane) => lane.block?.qualified).length, report.passed);
 });
+
+
+test("automatic hold creates distinct lane variants and a one-bar cap closes on the entry bar", () => {
+  const bases = ["BTC", "ETH", "SOL", "DOGE"];
+  const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
+  const options = { bases, series, intervalMin: 30, forwardDays: 5, maxStopRate: 0.02, keepAll: true };
+  const report = runSim({ ...options, autoHold: true, maxHoldBars: 1 });
+  assert.equal(new Set(report.lanes.map(lane => lane.id)).size, report.processed);
+  assert.ok(report.lanes.some(lane => lane.id.includes("-h2")));
+  assert.ok(report.fills.some(fill => fill.reason === "time"));
+  assert.ok(report.fills.every(fill => fill.entryTs === fill.exitTs));
+});
+
+
+test("chronological Exec validation keeps Block evidence independent and ignores later fills", async () => {
+  const { replayExecStage } = await import("./sim.ts");
+  const rule = { history: 4, last: 4, minPf: 1.15, lastPf: 1.15 };
+  const trades = Array.from({ length: 150 }, (_, i) => ({
+    entryBar: 2 * i, exitBar: 2 * i + 1, base: 0,
+    side: i % 2 === 0 ? "long" as const : "short" as const,
+    net: i % 2 === 0 ? (i % 4 === 0 ? 3 : -1) : (i % 4 === 1 ? -3 : 1),
+    hour: i, reason: "time", stopRate: 0.01, targetRate: 0.02,
+  }));
+  const prefix = replayExecStage({ trades: trades.slice(0, 80), posCounts: [] }, rule, 0, 0, true, 4);
+  const full = replayExecStage({ trades, posCounts: [] }, rule, 0, 0, true, 4);
+  assert.ok(prefix.passed.length > 10);
+  assert.ok(full.passed.every(trade => trade.side === "long"));
+  assert.deepEqual(full.passed.filter(trade => trade.exitBar < 160), prefix.passed);
+  assert.equal(full.incoming.length, full.passed.length + full.insufficient + full.belowPf);
+});

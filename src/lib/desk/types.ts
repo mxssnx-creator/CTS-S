@@ -62,6 +62,17 @@ export interface Settings {
   researchSignals: number;
   researchPositions: number;
   replayStopCap: number;
+  replayAutoHold: number;
+  replayHoldCapBars: number;
+  replayTightTpHoldBars: number;
+  replayTightTpAtr: number;
+  replayCostBuffer: number;
+  replayExecAligned: number;
+  replayDirectionalBlock: number;
+  replayExecConfirmN: number;
+  replayTightTpEqualVolume: number;
+  replayTightTpCostFloor: number;
+  replayQualificationSlip: number;
   autoPf: number;
   /** Max same-direction positions the axis will add. 1–8. */
   axisCont: number;
@@ -242,6 +253,12 @@ export interface SimLane {
     forwardSignals: number;
     forwardEvaluated: boolean;
     exec?: SimStats;
+    stressValidationPf?: number;
+    execValidationTrades?: number;
+    execValidationPf?: number;
+    directionalEvidence?: { side: Side; samples: number; historyPf: number | null; recentPf: number | null }[];
+    entryRejects?: { invalid: number; stopCost: number; targetCost: number; stopCap: number };
+    coordination?: "selected" | "lead-pf" | "family-already-selected" | "direction-overlap" | "partner-pf" | "lower-rank";
   };
 }
 

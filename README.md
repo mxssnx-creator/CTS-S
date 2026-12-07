@@ -31,3 +31,9 @@ The replay loader reports an incomplete 120-symbol roster when it cannot obtain 
 The optional signal pack includes directional-movement breakouts, RSI trend resets, PSAR and ADX confirmation, Bollinger re-entry and expansion, triangle breaks, BTC-relative residual fades, impulse failures, and efficiency pullbacks. These lanes evaluate closed candles only.
 
 The default initial stop cap in evidence replay is 3% of entry price. A tighter general stop setting still applies. The optional position sweep crosses ATR stops at 1.2, 1.8, and 2.4 with ATR targets at 2.2, 3.2, and 4.6. It compares no trail, fixed trail, three dynamic peak distances, a 2.5 ATR Chandelier, and a cost-adjusted break-even stop. Short, medium, and long lookbacks run at 8, 16, and 32 bars. These settings control replay research. They do not activate signed orders.
+
+### Hold and cost experiments
+
+Replay settings can cap the native duration, cap tight-target positions separately, or evaluate distinct hold variants for every enabled lane. Each hold variant has its own Block history. The Exec ranking option scores completed historical Exec admissions when enough are available, and strict mode requires them; a follow-up window can also require the prior confirmed Exec outcomes to stay profitable. Directional Block scopes the rolling evidence to the same lane and side.
+
+The cost-calibrated auto-hold preset applies a common higher-cost qualification rate and charges the chosen replay rate to each allocated fill. This lets two fee scenarios use the same positions and timestamps while the booked P&L reflects the selected costs. Native coordination is available separately. Tight-target sleeve weights can be raised to the configured overall ratio within Axis's existing notional budget and lead allocation.

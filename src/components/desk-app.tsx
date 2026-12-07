@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, YAxis } from "recharts";
 import { Activity, Lock, Octagon, Radio, Shield } from "lucide-react";
 import { deskAct, getDesk } from "@/lib/desk/api";
-import { PASS_HASH, RISK_SLIDERS, formatSlider, type SliderSpec } from "@/lib/desk/settings";
+import { PASS_HASH, REPLAY_COORDINATION_PRESETS, RISK_SLIDERS, formatSlider, type SliderSpec } from "@/lib/desk/settings";
 import type { DeskSnapshot, Settings, SimReport, TestRow } from "@/lib/desk/types";
 
 type Tab = "book" | "risk" | "lessons" | "report" | "sim" | "keys";
@@ -643,7 +643,7 @@ function showPf(n: number | null | undefined): string {
   return n.toFixed(2);
 }
 
-const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "researchSignals", "researchPositions", "replayStopCap", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
+const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "researchSignals", "researchPositions", "replayStopCap", "replayAutoHold", "replayHoldCapBars", "replayTightTpHoldBars", "replayTightTpAtr", "replayCostBuffer", "replayExecAligned", "replayDirectionalBlock", "replayExecConfirmN", "replayTightTpEqualVolume", "replayTightTpCostFloor", "replayQualificationSlip", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
 
 function SimPanel({
   sim,
@@ -664,6 +664,14 @@ function SimPanel({
         <p>
           The replay evaluates 30-minute BingX candles with older and recent evidence blocks for each lane. Exec Short requires positive PF over 10 completed samples. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
         </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button type="button" className="rounded border border-line px-3 py-1 text-xs"
+            onClick={() => setForm(current => ({ ...current, ...REPLAY_COORDINATION_PRESETS.native }))}>Native coordination</button>
+          <button type="button" className="rounded border border-line px-3 py-1 text-xs"
+            onClick={() => setForm(current => ({ ...current, ...REPLAY_COORDINATION_PRESETS.costCalibratedAuto }))}>
+            Cost-calibrated auto hold
+          </button>
+        </div>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           {specs.map((spec) => (
             <SliderField
@@ -784,6 +792,7 @@ function SimPanel({
                   <th className="px-3 py-2 font-medium">Fwd net</th>
                   <th className="px-3 py-2 font-medium">Stages</th>
                   <th className="px-3 py-2 font-medium">Axis L/S/N</th>
+                  {sim.exec && <th className="px-3 py-2 font-medium">Block / Axis</th>}
                 </tr>
               </thead>
               <tbody>
@@ -798,6 +807,7 @@ function SimPanel({
                     <td className="px-3 py-2">
                       {showPf(l.axisLongPf)}/{showPf(l.axisShortPf)}/{showPf(l.axisLastPf)}
                     </td>
+                    {sim.exec && <td className="px-3 py-2">{l.block?.reason}{l.block?.coordination ? ` / ${l.block.coordination}` : ""}</td>}
                   </tr>
                 ))}
               </tbody>
