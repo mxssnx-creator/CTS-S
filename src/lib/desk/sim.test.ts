@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { barExit, buildMarket, precomputePosCounts, profitFactor, runMtfPack, runSim, type Candle } from "./sim.ts";
+import { allocateReplay, barExit, buildMarket, precomputePosCounts, profitFactor, runMtfPack, runSim, type Candle } from "./sim.ts";
 import { resampleCandles } from "./indications.ts";
 
 test("profit factor", () => {
@@ -9,6 +9,20 @@ test("profit factor", () => {
   assert.equal(profitFactor([]), null);
   assert.equal(profitFactor([-1, -2]), 0);
   assert.equal(profitFactor([1, 2]), Number.POSITIVE_INFINITY);
+});
+
+test("physical allocation coalesces exact aliases and counts each rejected proposal once", () => {
+  const proposal = (base: number, entryBar: number, lane: string, config: string, notional: number) => ({
+    base, entryBar, lane, config, notional, exitBar: entryBar + 2, side: "long" as const, net: 5, hour: 0,
+    reason: "tp", stopRate: 0.01, targetRate: 0.015,
+  });
+  const trades = [proposal(0, 0, "base", "same", 100), proposal(0, 0, "axis", "same", 100),
+    proposal(0, 0, "different", "different", 100), proposal(1, 0, "larger", "sized", 150),
+    proposal(1, 1, "fits", "fits", 90), proposal(2, 1, "third", "third", 5),
+    proposal(0, 2, "same bar exit", "same", 20), proposal(0, 3, "after exit", "same", 20)];
+  const result = allocateReplay(trades, 3, 200, 2);
+  assert.deepEqual(result, { overlap: 5, allocation: { duplicate: 1, occupied: 2, concurrent: 1, notional: 1 } });
+  assert.deepEqual(trades.map(trade => trade.lane), ["axis", "fits", "after exit"]);
 });
 
 test("stop is filled when a bar hits both sides", () => {
@@ -244,7 +258,7 @@ test("Stage windows spawn exact children and Axis cannot change their admissions
   const grid = stageGrid([6], [16], last);
   grid.main.short = [0, 4];
   grid.main.last = NEGATIVE_LAST_NS;
-  const lanes = new Map<string, { parentKey: string; rows: typeof parent }>();
+  const lanes = new Map<string, { parentKey: string; rows: Readonly<typeof parent> }>();
   const report = stageProgress(parent, "BTC:long:cfg-A", rule, grid, { include: () => true,
     visit: lane => { if (lane.rows.length) lanes.set(lane.key, lane); } });
   assert.equal(report.evaluated.main, 12);
@@ -379,6 +393,8 @@ test("symbol replays finish every market and allocate exposure only after indepe
   assert.equal(coverage.reduce((sum, row) => sum + row.lanes, 0), result.processed);
   assert.equal(coverage.reduce((sum, row) => sum + row.execPassed, 0), result.exec!.passed.trades);
   assert.equal(coverage.reduce((sum, row) => sum + row.allocated, 0), result.book.trades);
+  assert.equal(result.entryHours!.length, 48);
+  assert.equal(result.entryHours!.reduce((sum, row) => sum + row.orders, 0), result.book.trades);
   assert.ok(result.fills.length > 0);
   assert.ok(result.fills.every(row => row.lane?.includes(row.base)));
   for (const trade of result.fills) {

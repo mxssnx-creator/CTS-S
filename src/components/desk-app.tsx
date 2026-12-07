@@ -709,7 +709,19 @@ function SimPanel({
             <p className="text-xs text-muted">
               Exec short {sim.exec.shortWindows.join("/")} · {sim.exec.incoming.trades} opportunities at PF {showPf(sim.exec.incoming.pf)}
               {" → "}{sim.exec.passed.trades} passed at PF {showPf(sim.exec.passed.pf)}
-              {" · "}{sim.exec.insufficient} lacked samples · {sim.exec.belowPf} failed PF · {sim.exec.overlap} overlapped
+              {" · "}{sim.exec.insufficient} lacked samples · {sim.exec.belowPf} failed PF · {sim.exec.overlap} unallocated proposals
+            </p>
+          )}
+          {sim.exec?.allocation && (
+            <p className="text-xs text-muted">
+              Allocation · {sim.exec.allocation.duplicate} duplicate paths · {sim.exec.allocation.occupied} occupied markets
+              {" · "}{sim.exec.allocation.concurrent} position limit · {sim.exec.allocation.notional} notional limit
+            </p>
+          )}
+          {sim.entryHours && (
+            <p className="text-xs text-muted">
+              Entry coverage · {sim.entryHours.filter(row => row.orders > 0).length}/{sim.entryHours.length} replay hours with orders
+              {" · "}{(sim.book.trades / Math.max(1, sim.entryHours.length)).toFixed(2)} orders per replay hour
             </p>
           )}
           {sim.symbolCoverage && (

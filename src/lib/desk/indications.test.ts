@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { directionalMovement, efficiencyRatio, indicationFromMids, macdLines, packSideFromBars, parabolicSar, resampleCandles, wilderRsi } from "./indications.ts";
+import { directionalMovement, efficiencyRatio, indicationFromMids, macdLines, packSideFromBars, packSidesFromBars, parabolicSar, resampleCandles, wilderRsi } from "./indications.ts";
 
 test("RSI rises on a one-way tape and does not read the future", () => {
   const up = Array.from({ length: 40 }, (_, i) => 100 + i);
@@ -62,6 +62,16 @@ test("the minute pack agrees across closed frames and ignores a future bar", () 
   const crashed = bars.map((bar) => ({ ...bar }));
   crashed[crashed.length - 1] = { ...crashed[crashed.length - 1]!, c: 1, l: 1, h: crashed[crashed.length - 1]!.h };
   assert.equal(packSideFromBars(bars.slice(0, -1))?.side, packSideFromBars(crashed.slice(0, -1))?.side);
+});
+
+test("each fully confirmed timeframe pack has its own live candidate", () => {
+  const bars = Array.from({ length: 420 }, (_, i) => {
+    const c = 100 + i * 0.15;
+    return { t: Date.UTC(2026, 0, 1) + i * 60_000, o: c - 0.05, h: c + 0.08, l: c - 0.08, c };
+  });
+  assert.deepEqual(packSidesFromBars(bars).map(({ kind, side }) => [kind, side]), [
+    ["mtf 1+5+15+30", "long"], ["mtf 1+5+15", "long"], ["mtf 15+30", "long"],
+  ]);
 });
 
 

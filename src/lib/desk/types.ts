@@ -388,6 +388,7 @@ export interface ExecReplay {
   insufficient: number;
   belowPf: number;
   overlap: number;
+  allocation?: { duplicate: number; occupied: number; concurrent: number; notional: number };
 }
 
 export interface SimReport {
@@ -415,6 +416,7 @@ export interface SimReport {
   lanes: SimLane[];
   equity: { t: number; e: number }[];
   hours: SimHour[];
+  entryHours?: { hour: number; orders: number }[];
   stages: SimStage[];
   fills: SimFill[];
   notes: string[];

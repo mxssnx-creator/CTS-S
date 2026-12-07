@@ -17,7 +17,7 @@ import {
   TYPE_VOLUME,
   type TrailMode,
 } from "./coords";
-import { indicationFromMids, packSideFromBars, type Bar } from "./indications";
+import { indicationsFromMids, packSidesFromBars, type Bar } from "./indications";
 import {
   decide,
   fitHawkes,
@@ -176,7 +176,7 @@ interface Desk {
   namesPending: boolean;
   evaluatedNames: Set<Base>;
   axisPauseBySet: Map<string, number>;
-  ideaAt: Partial<Record<Base, number>>;
+  ideaCursor: Partial<Record<Base, number>>;
   arbLogAt: number;
   /** Live scan list. Forced majors first, then the ranked extras, up to symbolCount. */
   names: Base[];
@@ -261,7 +261,7 @@ function createDesk(): Desk {
     namesPending: false,
     evaluatedNames: new Set(),
     axisPauseBySet: new Map(),
-    ideaAt: {},
+    ideaCursor: {},
     arbLogAt: 0,
     names: [...BASES],
     namesAt: 0,
@@ -317,12 +317,13 @@ function equityOf(d: Desk): number {
 const EVIDENCE_MAX_AGE_MS = 14 * 86_400_000;
 const EVIDENCE_LIMIT = 600;
 
-function executionKey(d: Desk, venue: VenueId, base: Base, side: Side, strategy: string) {
+function executionKey(d: Desk, venue: VenueId, base: Base, side: Side, strategy: string, trail: TrailMode) {
   const s = d.settings;
   const venueSettings = venue === "bingx" ? [s.bingxEnv, s.bingxTaker, s.bingxMaker] : [s.bybitTaker, s.bybitMaker];
   return JSON.stringify([venue, base, side, strategy, ...venueSettings, s.stopLoss,
     s.holdMin, s.trailMode, s.trailDyn, s.tp1, s.tp2, s.tp3, s.tp1Frac, s.tp2Frac,
-    s.slipOfFees, s.leverage, s.maxPerTrade, s.gate, s.maxSlippage, s.maxSpreadBps]);
+    s.slipOfFees, s.leverage, s.maxPerTrade, s.gate, s.maxSlippage, s.maxSpreadBps,
+    ...(s.trailMode === 3 && strategy !== "arb" ? [trail] : [])]);
 }
 
 function stageGridOf(s: Settings) {
@@ -400,7 +401,7 @@ function heal(d: Desk) {
   if (!d.evaluatedNames) d.evaluatedNames = new Set();
   if (!d.scanQueue) d.scanQueue = [];
   if (!d.scanStatus) d.scanStatus = new Map();
-  if (!d.ideaAt) d.ideaAt = {};
+  if (!d.ideaCursor) d.ideaCursor = {};
   if (!d.axisPauseBySet) d.axisPauseBySet = new Map();
   if (!Array.isArray(d.names)) d.names = [...BASES];
   if (!Number.isFinite(d.namesAt)) d.namesAt = 0;
@@ -423,22 +424,22 @@ function pushMid(d: Desk, base: Base, px: number) {
 
 }
 
-function trailFor(d: Desk): TrailMode {
+function trailsFor(d: Desk): TrailMode[] {
   const mode = d.settings.trailMode;
-  if (mode <= 0) return "off";
-  if (mode === 1) return "fixed";
-  if (mode === 2) return "dyn";
-  return d.seq % 2 === 0 ? "fixed" : "dyn";
+  if (mode <= 0) return ["off"];
+  if (mode === 1) return ["fixed"];
+  if (mode === 2) return ["dyn"];
+  return ["fixed", "dyn"];
 }
 
-function ideaOf(d: Desk, base: Base): { side: Side; score: number; kind: string } | null {
+function ideasOf(d: Desk, base: Base, now: number): { side: Side; score: number; kind: string }[] {
+  const bars = closedMinuteHistory(d.minutes[base] ?? [], now);
+  const pack = bars ? packSidesFromBars(bars) : [];
   const mids = d.mids[base];
-  if (!mids || mids.length < 8) return null;
-  const last = d.ideaAt[base] ?? 0;
-  if (Date.now() - last < 60_000) return null;
+  if (!mids || mids.length < 8) return pack;
   const a = mids[mids.length - 8]!;
   const b = mids[mids.length - 1]!;
-  if (!(a > 0) || !(b > 0)) return null;
+  if (!(a > 0) || !(b > 0)) return pack;
   const ret = b / a - 1;
   let lo = a;
   let hi = a;
@@ -455,16 +456,11 @@ function ideaOf(d: Desk, base: Base): { side: Side; score: number; kind: string 
   const beta = betaOf(d.rets[base] ?? [], d.rets.BTC ?? []);
   const btc = btcIndication(ret, btcRet, beta);
   const rev = reverseIndication(ret, btcRet, atrPct / 4);
-  if (btc.side && btc.score >= rev.score) return { side: btc.side, score: btc.score, kind: `btc ${btc.note}` };
-  if (rev.side) return { side: rev.side, score: rev.score, kind: "rev" };
-  const extra = indicationFromMids(mids);
-  if (extra) return extra;
-  const bars = closedMinuteHistory(d.minutes[base] ?? [], Date.now());
-  if (bars) {
-    const pack = packSideFromBars(bars);
-    if (pack) return pack;
-  }
-  return null;
+  const moves: { side: Side; score: number; kind: string }[] = [];
+  if (btc.side) moves.push({ side: btc.side, score: btc.score, kind: `btc ${btc.note}` });
+  if (rev.side) moves.push({ side: rev.side, score: rev.score, kind: "rev" });
+  moves.sort((a, b) => b.score - a.score);
+  return [...moves, ...indicationsFromMids(mids), ...pack];
 }
 
 function ensureTimer() {
@@ -840,54 +836,47 @@ async function consider(d: Desk, base: Base) {
 
   pushMid(d, base, q.last);
   const spr = spreadBps(q.bid, q.ask);
-  let lean = tape.lean;
-  let leanP = tape.p;
-  let kind = "tape";
-  if (lean === "neutral") {
-    const idea = ideaOf(d, base);
-    if (!idea) {
-      const reason = `${base} no majority`;
-      log(d, `SKIP ${venue.toUpperCase()} ${reason}`);
-      skip(reason);
-      agent(d, "VAULT", `${base} spread ${spr === null ? "unknown" : spr.toFixed(2) + " bps"} · waiting`, "idle");
-      agent(d, "FLASH", "waiting", "wait");
-      return;
-    }
-    lean = idea.side;
-    leanP = Math.min(0.72, 0.56 + Math.min(0.12, idea.score));
-    kind = idea.kind;
-    d.ideaAt[base] = Date.now();
-    agent(d, "VAULT", `${base} ${kind} → ${lean}`, "run");
-  }
-  const proofKey = executionKey(d, venue, base, lean, kind);
-  const pause = axisPauseRemaining(d, proofKey);
-  if (pause > 0) {
-    log(d, `SKIP ${base} axis pause ${pause - 1} left`);
-    skip("axis pause");
-    return;
-  }
-  const exactCloses = exactNets(d, proofKey, Date.now());
-  const axis = sequentialOnNets(exactCloses, d.settings.longN, d.settings.shortN,
-    d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1);
-  const liveSets = d.mode === "LIVE" ? liveStageEvidence(exactCloses, proofKey, {
+  const now = Date.now();
+  const signals = ideasOf(d, base, now).map(idea => ({ side: idea.side, kind: idea.kind,
+    probability: Math.min(0.72, 0.56 + Math.min(0.12, idea.score)) as number | null }));
+  if (tape.lean !== "neutral") signals.unshift({ side: tape.lean, kind: "tape", probability: tape.p });
+  const grid = stageGridOf(d.settings);
+  const window = {
     history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
-  }, d.settings.minPf, stageGridOf(d.settings)) : [];
-  const liveReady = liveSets.some(set => set.stage === "exec" && set.eligible);
-  if (d.mode === "LIVE" && (venue !== "bingx" || !liveReady)) {
-    const required = BASE_LONG_NS[0] + BASE_SHORT_NS[0];
-    const deepest = [...liveSets].reverse().find(set => !set.eligible && set.available >= set.required);
-    const reason = venue !== "bingx" ? "venue not enabled for signed entry" :
-      exactCloses.length < required ? `Base samples ${exactCloses.length}/${required} on exact set` :
-      deepest ? `${deepest.stage} PF or outcome checks failed on exact set` : "Stage Last-N samples or PF below minimum";
+  };
+  const trails = trailsFor(d);
+  const openCount = { long: 0, short: 0 };
+  for (const pos of d.positions) openCount[pos.side]++;
+  const checks = signals.flatMap(signal => trails.map(trail => {
+    const key = executionKey(d, venue, base, signal.side, signal.kind, trail);
+    const closes = exactNets(d, key, now);
+    const sets = liveStageEvidence(closes, key, window, d.settings.minPf, grid);
+    const passed = sets.some(set => set.stage === "exec" && set.eligible);
+    return { ...signal, trail, key, closes, passed, pause: axisPauseRemaining(d, key),
+      space: openCount[signal.side] < d.settings.axisCont };
+  }));
+  const ready = checks.filter(check => check.pause === 0 && check.space &&
+    (d.mode === "PAPER" || (venue === "bingx" && check.passed)));
+  const cursor = d.ideaCursor[base] ?? 0;
+  const next = ready[cursor % ready.length];
+  if (!next) {
+    const samples = checks.reduce((max, row) => Math.max(max, row.closes.length), 0);
+    const minimum = BASE_LONG_NS[0] + BASE_SHORT_NS[0];
+    const reason = !checks.length ? "no active signal" :
+      d.mode === "LIVE" && venue !== "bingx" ? "venue not enabled for signed entry" :
+      d.mode === "LIVE" && !checks.some(row => row.passed) ?
+        (samples < minimum ? `Base samples ${samples}/${minimum} across ${checks.length} exact lanes` : `Stage Last-N failed on ${checks.length} exact lanes`) :
+      checks.every(row => !row.space) ? "axis count" : "axis pause";
     log(d, `SKIP ${venue.toUpperCase()} ${base} ${reason}`);
     skip(reason);
+    agent(d, "FLASH", "waiting", "wait");
     return;
   }
-  if (d.positions.filter((p) => p.side === lean).length >= d.settings.axisCont) {
-    log(d, `SKIP ${base} axis count ${d.settings.axisCont} ${lean}`);
-    skip("axis count");
-    return;
-  }
+  d.ideaCursor[base] = cursor + 1;
+  const { side: lean, probability: leanP, kind, trail, key: proofKey, closes: exactCloses } = next;
+  agent(d, "VAULT", `${base} ${kind} ${trail} → ${lean} · ${checks.length} lanes evaluated`, "run");
+  const axis = sequentialOnNets(exactCloses, d.settings.longN, d.settings.shortN,
+    d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1);
   const riskFraction = axisFraction(d.settings.maxPerTrade, axis.ok ? axis.passed : 0, d.settings.axisVolume);
   const production = d.mode === "LIVE" && venue === "bingx" && bingxBookOf(d.settings.bingxEnv) === "prod";
   const requested = production ? Math.min(riskFraction, d.settings.carefulCap) : riskFraction;
@@ -897,8 +886,10 @@ async function consider(d: Desk, base: Base) {
     return;
   }
 
-  const bookR = venue === "bingx" ? await bingxBook(base) : await bybitBook(base);
-  const fundR = venue === "bingx" ? await bingxFunding(base) : { error: "bybit funding not read on this tick" as const };
+  const [bookR, fundR] = await Promise.all([
+    venue === "bingx" ? bingxBook(base) : bybitBook(base),
+    venue === "bingx" ? bingxFunding(base) : { error: "bybit funding not read on this tick" as const },
+  ]);
   let book: Book | null = null;
   if (!("error" in bookR)) {
     book = bookR.book;
@@ -999,6 +990,14 @@ async function consider(d: Desk, base: Base) {
     }
     return;
   }
+  if (decision.side !== lean) {
+    skip("decision side differs from evaluated lane");
+    return;
+  }
+  if (!trailsFor(d).includes(trail) || executionKey(d, venue, base, lean, kind, trail) !== proofKey) {
+    skip("configuration changed during entry checks");
+    return;
+  }
   if (!book || !walk.ok) {
     skip("book walk failed");
     log(d, `REJECTED ${venue.toUpperCase()} ${base} book walk failed`, "warn");
@@ -1013,7 +1012,7 @@ async function consider(d: Desk, base: Base) {
   let qty = qty0;
   let fillPx = walk.vwap;
   if (d.mode === "LIVE") {
-    const live = await sendLive(d, venue, base, decision.side, qty, executionKey(d, venue, base, decision.side, kind), walk.vwap);
+    const live = await sendLive(d, venue, base, decision.side, qty, proofKey, walk.vwap);
     if ("error" in live) {
       log(d, `ERROR LIVE ${venue.toUpperCase()} ${base} ${live.error}`, "down");
       agent(d, "FLASH", live.error, "down");
@@ -1049,11 +1048,11 @@ async function consider(d: Desk, base: Base) {
     peak: fillPx,
     blindSince: 0,
     entrySpread: spr ?? Number.NaN,
-    tag: `${kind} ${trailFor(d)}`,
+    tag: `${kind} ${trail}`,
     baseDist: Math.abs(fillPx - stop),
-    trail: trailFor(d),
+    trail,
     pairId: "",
-    evidence: { key: executionKey(d, venue, base, decision.side, kind), paper: d.mode === "PAPER",
+    evidence: { key: proofKey, paper: d.mode === "PAPER",
       net: -fee * (1 + d.settings.slipOfFees), valid: true },
     signedBook: d.mode === "LIVE" && venue === "bingx" ? bingxBookOf(d.settings.bingxEnv) : undefined,
   };
@@ -1412,8 +1411,8 @@ async function scanArb(d: Desk) {
     if (!a || !b || Date.now() - a.ts > 15_000 || Date.now() - b.ts > 15_000) continue;
     const plan = arbPlan(a.last, b.last, cost.roundTrip, d.settings.arbMinBps);
     if (!plan) continue;
-    const longKey = executionKey(d, plan.cheap, base, "long", "arb");
-    const shortKey = executionKey(d, plan.rich, base, "short", "arb");
+    const longKey = executionKey(d, plan.cheap, base, "long", "arb", "fixed");
+    const shortKey = executionKey(d, plan.rich, base, "short", "arb", "fixed");
     const axes = [longKey, shortKey].map(key => sequentialOnNets(exactNets(d, key, Date.now()),
       d.settings.longN, d.settings.shortN, d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1));
     const onPause = [longKey, shortKey].map(key => axisPauseRemaining(d, key)).some(Boolean);
@@ -1455,7 +1454,7 @@ async function scanArb(d: Desk) {
         baseDist: Math.abs(px - stop),
         trail: "fixed",
         pairId,
-        evidence: { key: executionKey(d, venue, base, side, "arb"), paper: true,
+        evidence: { key: executionKey(d, venue, base, side, "arb", "fixed"), paper: true,
           net: -fee * (1 + d.settings.slipOfFees), valid: true },
       };
       d.positions.push(pos);

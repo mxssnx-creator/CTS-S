@@ -205,6 +205,7 @@ type EntryRejects = { invalid: number; stopCost: number; targetCost: number; sto
 
 interface DeskTrade {
   axisPriority?: number;
+  config?: string;
   entryBar: number;
   exitBar: number;
   base: number;
@@ -1153,12 +1154,21 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
   const windows = new Map<string, { stage: Stage; window: StageWindow; evaluated: number;
     reached: number; thin: number; inputs: number; rows: Set<ClosedTrade> }>();
   const inRange = (row: ClosedTrade) => row.entryBar >= from;
+  const forwardRows = new WeakMap<readonly ClosedTrade[], ClosedTrade[]>();
+  const forward = (rows: readonly ClosedTrade[]) => {
+    let result = forwardRows.get(rows);
+    if (!result) {
+      result = rows.filter(inRange);
+      forwardRows.set(rows, result);
+    }
+    return result;
+  };
   for (const rows of blockHistory ? Object.values(blockHistory) : [lane.trades]) {
     const stream = rows.at(-1)?.reason === "mark" ? rows.slice(0, -1) : rows;
     const counts = blockHistory ? precomputePosCounts(stream.map(row => row.net)) : lane.posCounts;
     if (!stream.length) continue;
     const progress = stageProgress(stream, JSON.stringify([relation, stream[0]!.side]), rule, grid, {
-      allowBase: i => (counts[i] ?? 0) >= quorum, include: inRange, confirm: confirmN,
+      allowBase: quorum > 0 ? i => (counts[i] ?? 0) >= quorum : undefined, include: inRange, confirm: confirmN,
       inspect: auditWindows ? (stage, window, rows, reachedCount, thin, inputCount) => {
         const key = `${stage}:${window.long}:${window.short}:${window.last}`;
         let audit = windows.get(key);
@@ -1174,12 +1184,12 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
       } : undefined,
       visit: child => {
         if (child.stage !== "exec") {
-          for (const row of child.rows) if (inRange(row)) passedByStage[child.stage].add(row);
+          for (const row of forward(child.rows)) passedByStage[child.stage].add(row);
           return;
         }
-        const inputs = child.input.filter(inRange);
-        const exec = child.rows.filter(inRange);
+        const inputs = forward(child.input);
         if (!inputs.length) return;
+        const exec = forward(child.rows);
         projections.push({ key: child.key, realKey: child.parentKey, window: child.window, side: stream[0]!.side,
           real: inputs, exec, allExec: child.rows, execThin: child.pending.length });
         if (permitted && !permitted.has(child.key)) return;
@@ -2005,26 +2015,48 @@ interface SymbolPass {
   execPassed: ClosedTrade[];
 }
 
-function allocateReplay(trades: DeskTrade[], markets: number, notional: number, cap: number, ranked = false) {
+export function allocateReplay(trades: DeskTrade[], markets: number, notional: number, cap: number, ranked = false) {
   const turn = (trade: DeskTrade) => (trade.base + markets - trade.entryBar % markets) % markets;
   trades.sort((a, b) => a.entryBar - b.entryBar || (ranked ?
     (b.axisPriority ?? 0) - (a.axisPriority ?? 0) :
     turn(a) - turn(b) || a.lane.localeCompare(b.lane)));
   const open = new Map<number, DeskTrade>();
+  const seen = new Map<number, Set<string>>();
+  const allocation = { duplicate: 0, occupied: 0, concurrent: 0, notional: 0 };
   let write = 0;
-  let rejected = 0;
+  let entryBar = -1;
+  let reserved = 0;
   for (const trade of trades) {
-    for (const [market, position] of open) if (position.exitBar < trade.entryBar) open.delete(market);
-    const reserved = [...open.values()].reduce((total, current) => total + current.notional, 0);
-    if (open.has(trade.base) || open.size >= cap || reserved + trade.notional > notional + 1e-8) {
-      rejected++;
-      continue;
+    if (trade.entryBar !== entryBar) {
+      entryBar = trade.entryBar;
+      seen.clear();
+      reserved = 0;
+      for (const [market, position] of open) {
+        if (position.exitBar < entryBar) open.delete(market);
+        else reserved += position.notional;
+      }
     }
-    open.set(trade.base, trade);
-    trades[write++] = trade;
+    if (trade.config) {
+      let market = seen.get(trade.base);
+      if (!market) seen.set(trade.base, market = new Set());
+      const key = `${trade.config}:${trade.side}:${trade.notional}`;
+      if (market.has(key)) {
+        allocation.duplicate++;
+        continue;
+      }
+      market.add(key);
+    }
+    if (open.has(trade.base)) allocation.occupied++;
+    else if (open.size >= cap) allocation.concurrent++;
+    else if (reserved + trade.notional > notional + 1e-8) allocation.notional++;
+    else {
+      open.set(trade.base, trade);
+      reserved += trade.notional;
+      trades[write++] = trade;
+    }
   }
   trades.length = write;
-  return rejected;
+  return { allocation, overlap: allocation.duplicate + allocation.occupied + allocation.concurrent + allocation.notional };
 }
 
 function checkSimTape(input: SimInput) {
@@ -2308,7 +2340,6 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
       if (baseline) baselineForwardLane = end;
       for (const index of indices) {
         let candidate = laneBest.get(index);
-        if (input.keepAll || candidate) lanes[index] = end;
         const rule = { ...evidenceRule, short: shortByLane[index] };
         const stage = replayExecStage(end, rule, historicalSelection ? posNeed0 : 0, preEnd, directionalBlock, input.execConfirmN, stageLast,
           productionGrid(index), m.focus === undefined ? configsByLane[index]!.id : `${m.bases[m.focus]} · ${configsByLane[index]!.id}`, historicalSelection ? candidate?.permittedSets : undefined, input.auditWindows);
@@ -2332,6 +2363,7 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
             candidate = undefined;
           }
         }
+        if (input.keepAll || candidate) lanes[index] = end;
         const eligibleSets = stage.projections.filter(row => row.exec.length > 0);
         const allocatedSets = historicalSelection ? eligibleSets.filter(row => candidate?.permittedSets?.has(row.key)) : eligibleSets;
         status.stageForward = input.keepAll && !input.auditWindows ? allocatedSets.map(row => ({
@@ -2436,6 +2468,7 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   let label = BASELINE_ID;
   let fitNote = "";
   let overlap = 0;
+  let allocation: ExecReplay["allocation"];
 
   const volumeFor = (cfg: Config) => {
     const volume = input.tightTpEqualVolume && !cfg.fixedBracket && !cfg.stepBracket && cfg.tpAtr <= (input.tightTpAtr ?? 2.2)
@@ -2465,7 +2498,8 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
         : gatedRows(lane, preEnd, nBars, cand.longN, cand.shortN, cand.lastN, cand.minPf, cand.posNeed, 1));
       for (const t of rows) {
         const label = configsByLane[cand.lane]!.id;
-        fwd.push({ ...t, net: t.net * scale, lane: cand.setOwners?.get(t) ?? label, notional: notional * scale });
+        fwd.push({ ...t, net: t.net * scale, lane: cand.setOwners?.get(t) ?? label, notional: notional * scale,
+          config: lane.cfg.id });
       }
       if (!cand.validated && !cand.evidenceRows) {
         fwdStages.push(
@@ -2475,8 +2509,9 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     }
     for (const [index, entries] of axisEntries) {
       const scale = volumeFor(configsByLane[index]!);
+      const lane = lanes[index]!;
       for (const [trade, set] of entries) fwd.push({ ...trade, net: trade.net * scale, lane: set.key,
-        notional: notional * scale, axisPriority: set.pf });
+        notional: notional * scale, axisPriority: set.pf, config: lane.cfg.id });
     }
     if (evidenceRule) {
       if (scope) {
@@ -2486,7 +2521,7 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
         }
         fwd.length = 0;
       } else {
-        overlap = allocateReplay(fwd, m.bases.length, notional, input.maxConcurrent ?? 4, historicalSelection);
+        ({ allocation, overlap } = allocateReplay(fwd, m.bases.length, notional, input.maxConcurrent ?? 4, historicalSelection));
       }
     }
     fwd.sort((a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar);
@@ -2683,6 +2718,7 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     insufficient: forwardExecLedgers.reduce((total, ledger) => total + ledger.insufficient, 0),
     belowPf: forwardExecLedgers.reduce((total, ledger) => total + ledger.belowPf, 0),
     overlap,
+    allocation,
   } : undefined;
   const book = { ...bookStats, mode, label };
   const fills: SimFill[] = (input.keepAll ? bookTrades : bookTrades.slice(-40)).map((t) => ({
@@ -2797,10 +2833,14 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
   const result = report!;
   const equity = input.equity ?? 10_000;
   const barMs = input.intervalMin * 60_000;
-  const overlap = allocateReplay(scope.proposals, input.bases.length, input.notional ?? 6000, input.maxConcurrent ?? 4);
+  const { allocation, overlap } = allocateReplay(scope.proposals, input.bases.length, input.notional ?? 6000, input.maxConcurrent ?? 4);
   const byExit = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
   const bookTrades = scope.proposals.sort(byExit);
   const stats = statsOf(bookTrades, equity);
+  const firstHour = Math.floor(result.fwdFromTs / 3_600_000);
+  const lastHour = Math.floor(result.toTs / 3_600_000);
+  const entryHours = Array.from({ length: lastHour - firstHour + 1 }, (_, index) => ({ hour: firstHour + index, orders: 0 }));
+  for (const trade of bookTrades) entryHours[Math.floor(scope.market.t[trade.entryBar]! / 3_600_000) - firstHour]!.orders++;
   for (const trade of bookTrades) coverage[trade.base]!.allocated++;
   const book: SimReport["book"] = { ...stats, mode: bookTrades.length ? "coordinated" : "baseline",
     label: bookTrades.length ? `${coverage.filter(row => row.allocated > 0).length} symbols allocated` : "FLAT" };
@@ -2811,10 +2851,10 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
   return {
     ...result, book, coordinated: bookTrades.length ? stats : null, candidates, passed, processed, excludedProfiles: [...excluded],
     baseline: statsOf(scope.baseline.sort(byExit), equity), symbolCoverage: coverage,
-    exec: result.exec ? { ...result.exec, qualifiedLanes: passed, incomingLanes, insufficient, belowPf, overlap,
+    exec: result.exec ? { ...result.exec, qualifiedLanes: passed, incomingLanes, insufficient, belowPf, overlap, allocation,
       incoming: statsOf(scope.execIncoming.sort(byExit), equity), passed: statsOf(scope.execPassed.sort(byExit), equity) } : undefined,
     equity: equityCurve(bookTrades, scope.market.t, result.fwdFromTs, result.toTs + barMs, equity),
-    hours: hourRows(bookTrades), fills, stages: [], gate: null,
+    hours: hourRows(bookTrades), entryHours, fills, stages: [], gate: null,
     lanes: input.keepAll ? lanes : lanes.sort((a, b) => b.fwdTrades - a.fwdTrades || b.preTrades - a.preTrades).slice(0, 16),
     notes: [
       `All ${coverage.length} symbols were walked through the final candle. Evidence belongs to one market, direction and exact config. Physical allocation runs once after all symbol candidates are collected.`,
