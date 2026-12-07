@@ -1,4 +1,4 @@
-import { DEFAULT_PREHISTORY_DAYS, EVIDENCE_WINDOWS, EXEC_SHORT_N, MAX_EVIDENCE_WINDOW, REPLAY_MAX_STOP_RATE } from "./evidence";
+import { DEFAULT_PREHISTORY_DAYS, EVIDENCE_WINDOWS, EXEC_SHORT_N, MAX_EVIDENCE_WINDOW, MAX_PREHISTORY_DAYS, REPLAY_MAX_STOP_RATE } from "./evidence";
 import type { Settings, VenueId } from "./types";
 import { positionCostRate, snapStep } from "./coords";
 import { RANK_LABELS } from "./universe";
@@ -51,10 +51,9 @@ export const DEFAULT_SETTINGS: Settings = {
   blockPauseBars: 0,
   researchSignals: 0,
   crossProjectSignals: 0,
-  replayMicro: 0,
-  replayMinimal: 0,
-  replayShort: 0,
-  replayIncludeWeak: 0,
+  replayMicro: 1,
+  replayMinimal: 1,
+  replayShort: 1,
   researchPositions: 0,
   replayStopCap: REPLAY_MAX_STOP_RATE,
   replayAutoHold: 0,
@@ -161,7 +160,7 @@ export function clampSettings(next: Settings): Settings {
   }
   s.execShortN = EXEC_SHORT_N;
   s.autoPf = Math.round(clamp(s.autoPf, 0, 1));
-  for (const key of ["replayMicro", "replayMinimal", "replayShort", "replayIncludeWeak"] as const) {
+  for (const key of ["replayMicro", "replayMinimal", "replayShort"] as const) {
     s[key] = Math.round(clamp(s[key], 0, 1));
   }
   s.crossProjectSignals = Math.round(clamp(s.crossProjectSignals, 0, 1));
@@ -191,7 +190,7 @@ export function clampSettings(next: Settings): Settings {
   s.symbolCount = Math.round(clamp(s.symbolCount, 8, 120));
   s.rankMode = Math.round(clamp(s.rankMode, 0, 3));
   s.forwardDays = Math.round(clamp(s.forwardDays, 3, 14));
-  s.preHistoryDays = Math.round(clamp(s.preHistoryDays, 14, 45));
+  s.preHistoryDays = Math.round(clamp(s.preHistoryDays, 14, MAX_PREHISTORY_DAYS));
   s.posNeed = Math.round(clamp(s.posNeed, 2, 4));
   s.bingxEnv = Math.round(clamp(s.bingxEnv, 0, 1));
   return s;
@@ -263,7 +262,6 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("replayMicro", "Replay Micro positions", 0, 1, 1, 0, "Windows"),
   slider("replayMinimal", "Replay Minimal positions", 0, 1, 1, 0, "Windows"),
   slider("replayShort", "Replay Short positions", 0, 1, 1, 0, "Windows"),
-  slider("replayIncludeWeak", "Include excluded profiles for research", 0, 1, 1, 0, "Windows"),
   slider("crossProjectSignals", "Cross-project candidate signals in replay", 0, 1, 1, 0, "Windows"),
   slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),
   slider("researchPositions", "Experimental stop, target and trail grid", 0, 1, 1, 0, "Windows"),
@@ -290,7 +288,7 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("rankMode", "Order symbols by", 0, 3, 1, 0, "Universe"),
   slider("bingxEnv", "BingX book", 0, 1, 1, 0, "Universe"),
   slider("forwardDays", "Forward days", 3, 14, 1, 0, "Universe"),
-  slider("preHistoryDays", "Replay prehistory days", 14, 45, 1, 0, "Universe"),
+  slider("preHistoryDays", "Replay prehistory days", 14, MAX_PREHISTORY_DAYS, 1, 0, "Universe"),
   slider("volumeRatio", "Volume ratio", 0, 0.6, 0.01, 2, "Universe"),
   slider("slipOfFees", "Slippage of fees", 0, 0.5, 0.01, 2, "Costs"),
   slider("bingxTaker", "BingX taker", 0.0001, 0.001, 0.0001, 4, "Costs"),

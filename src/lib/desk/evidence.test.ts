@@ -96,3 +96,10 @@ test("unknown closes block only Last-N windows that contain them", () => {
     assert.equal(evidenceAt(arranged, 15, { history: 5, short: 5, last: 5, minPf: 1.15, lastPf: 1.15 }).ok, false);
   }
 });
+
+test("replay history reserves a separate indicator warm-up before the full default prehistory", async () => {
+  const { replayHistoryBars, DEFAULT_PREHISTORY_DAYS, REPLAY_WARMUP_BARS, MAX_PREHISTORY_DAYS } = await import("./evidence.ts");
+  assert.equal(DEFAULT_PREHISTORY_DAYS, 56);
+  assert.equal(replayHistoryBars(DEFAULT_PREHISTORY_DAYS, 5, 30), (56 + 5) * 48 + REPLAY_WARMUP_BARS);
+  assert.equal(replayHistoryBars(MAX_PREHISTORY_DAYS, 5, 30), (90 + 5) * 48 + REPLAY_WARMUP_BARS);
+});

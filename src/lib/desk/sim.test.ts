@@ -335,8 +335,8 @@ test("replay range identities carry independent position geometry and retain the
   const options = { bases, series, intervalMin: 30, forwardDays: 2, entryPolicy: "evidence" as const,
     baseShortNs: [6], keepAll: true, crossProjectSignals: true,
     positionRanges: ["Micro", "Minimal", "Short"] as const };
-  const filtered = runSim(options);
-  const expanded = runSim({ ...options, includeWeakConfigs: true });
+  const filtered = runSim({ ...options, includeWeakConfigs: false });
+  const expanded = runSim(options);
   assert.ok(filtered.excludedProfiles?.some(id => id.startsWith("cts-kn-momentum")));
   assert.ok(expanded.lanes.some(lane => lane.type === "cts-kn-momentum"));
   assert.ok(!filtered.lanes.some(lane => lane.type === "cts-kn-momentum"));
@@ -345,4 +345,20 @@ test("replay range identities carry independent position geometry and retain the
     assert.ok(lanes.length > 10);
     assert.ok(lanes.every(lane => lane.block?.forwardEvaluated && lane.id.includes(range.toLowerCase())));
   }
+});
+
+test("default evidence allocation keeps all Last-N qualified directional configurations", async () => {
+  const { stageGrid } = await import("./stage-tree.ts");
+  const bases = ["BTC", "ETH", "SOL", "BNB"];
+  const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
+  const grid = stageGrid([0], [0], { base: 0, main: 0, real: 0, exec: 0 });
+  const result = runSim({ bases, series, intervalMin: 30, forwardDays: 4, entryPolicy: "evidence",
+    stageWindows: grid, baseShortNs: [0], posNeed: 4, directionalBlock: true, keepAll: true });
+  assert.ok(result.exec!.passed.trades > 0);
+  assert.equal(result.excludedProfiles?.length, 0);
+  for (const lane of result.lanes) {
+    assert.equal(lane.block?.qualified, Boolean(lane.block?.stageForwardStats?.exec.trades));
+    assert.equal(lane.block?.forwardEvaluated, true);
+  }
+  assert.equal(result.passed, result.lanes.filter(lane => lane.block?.qualified).length);
 });

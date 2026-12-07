@@ -1,4 +1,4 @@
-import { DEFAULT_PREHISTORY_DAYS } from "./evidence.ts";
+import { DEFAULT_PREHISTORY_DAYS, replayHistoryBars } from "./evidence.ts";
 import type { Candle } from "./sim.ts";
 import { PACK_MIN_BARS } from "./scan.ts";
 import { BASES, type Base } from "./types.ts";
@@ -285,7 +285,7 @@ async function fetchSwapHistory(mode: RankMode, count: number, forwardDays: numb
   const ok: { base: string; rows: Candle[] }[] = [];
   const failed: string[] = [];
   const span = 30 * 60_000;
-  const minBars = Math.max(800, (forwardDays + preHistoryDays) * 48);
+  const minBars = replayHistoryBars(preHistoryDays, forwardDays, 30);
   const firstBar = cutoff - minBars * span;
   const pages = Math.ceil(minBars / 995);
   for (let cursor = 0; cursor < ranked.length && ok.length < count;) {

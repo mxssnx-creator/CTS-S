@@ -643,7 +643,7 @@ function showPf(n: number | null | undefined): string {
   return n.toFixed(2);
 }
 
-const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "crossProjectSignals", "replayMicro", "replayMinimal", "replayShort", "replayIncludeWeak", "stageMainLong", "stageMainShort", "stageRealLong", "stageRealShort", "stageExecLong", "researchSignals", "researchPositions", "replayStopCap", "replayAutoHold", "replayHoldCapBars", "replayTightTpHoldBars", "replayTightTpAtr", "replayCostBuffer", "replayExecAligned", "replayDirectionalBlock", "replayExecConfirmN", "replayTightTpEqualVolume", "replayTightTpCostFloor", "replayQualificationSlip", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
+const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "crossProjectSignals", "replayMicro", "replayMinimal", "replayShort", "stageMainLong", "stageMainShort", "stageRealLong", "stageRealShort", "stageExecLong", "researchSignals", "researchPositions", "replayStopCap", "replayAutoHold", "replayHoldCapBars", "replayTightTpHoldBars", "replayTightTpAtr", "replayCostBuffer", "replayExecAligned", "replayDirectionalBlock", "replayExecConfirmN", "replayTightTpEqualVolume", "replayTightTpCostFloor", "replayQualificationSlip", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
 
 function SimPanel({
   sim,
