@@ -61,13 +61,14 @@ export function evidencePrefix(nets: number[]): EvidencePrefix {
   const wins = [0];
   const losses = [0];
   const unknown = [0];
-  for (const net of nets) {
+  for (let i = 0; i < nets.length; i++) {
+    const net = nets[i]!;
     const known = Number.isFinite(net);
-    win.push(win.at(-1)! + (known && net > 0 ? net : 0));
-    loss.push(loss.at(-1)! + (known && net < 0 ? -net : 0));
-    wins.push(wins.at(-1)! + Number(known && net > 0));
-    losses.push(losses.at(-1)! + Number(known && net < 0));
-    unknown.push(unknown.at(-1)! + Number(!known));
+    win.push(win[i]! + (known && net > 0 ? net : 0));
+    loss.push(loss[i]! + (known && net < 0 ? -net : 0));
+    wins.push(wins[i]! + Number(known && net > 0));
+    losses.push(losses[i]! + Number(known && net < 0));
+    unknown.push(unknown[i]! + Number(!known));
   }
   return { win, loss, wins, losses, unknown };
 }

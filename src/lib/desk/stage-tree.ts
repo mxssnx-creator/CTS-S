@@ -58,16 +58,10 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
   const insufficient = { base: 0, main: 0, real: 0, exec: 0 };
   // Each parent is walked once per configured policy. Its branches retain row
   // references, and a branch with no admissions never creates descendants.
-  const states = new WeakMap<readonly T[], { prefix: ReturnType<typeof evidencePrefix>; included: boolean[] }>();
-  function visit(parent: readonly T[], parentKey: string, depth: number) {
+  function visit(parent: readonly T[], parentKey: string, depth: number, sharedPrefix?: ReturnType<typeof evidencePrefix>) {
     const stage = STAGES[depth]!;
     if (parent.length === 0) return;
-    let state = states.get(parent);
-    if (!state) {
-      state = { prefix: evidencePrefix(parent.map(row => row.net)), included: parent.map(options.include) };
-      states.set(parent, state);
-    }
-    const { prefix, included } = state;
+    const prefix = sharedPrefix ?? evidencePrefix(parent.map(row => row.net));
     const { long, short, last } = grid[stage];
     const confirm = stage === "exec" ? options.confirm ?? 0 : 0;
     const allow = depth === 0 ? options.allowBase : undefined;
@@ -78,9 +72,9 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       const window = { long: l, short: s, last: n };
       if (!required && !allow && !confirm) {
         reached[stage]++;
-        if (options.inspect) options.inspect(stage, window, parent, 1, 0, included.filter(Boolean).length);
+        if (options.inspect) options.inspect(stage, window, parent, 1, 0, parent.filter(options.include).length);
         options.visit({ key, parentKey, stage, window, rows: parent, input: parent, pending: [], rejected: [] });
-        if (stage !== "exec" && (!options.candidate || parent.at(-1) === options.candidate)) visit(parent, key, depth + 1);
+        if (stage !== "exec" && (!options.candidate || parent.at(-1) === options.candidate)) visit(parent, key, depth + 1, prefix);
         continue;
       }
       let thin = 0;
@@ -99,7 +93,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       for (let i = 0; i < parent.length; i++) {
         const row = parent[i]!;
         if (allow && !allow(i)) continue;
-        const reported = included[i];
+        const reported = options.include(row);
         if (reported) inRange++;
         if (i < required) {
           if (reported) {

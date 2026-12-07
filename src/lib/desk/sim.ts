@@ -1154,15 +1154,10 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
   const windows = new Map<string, { stage: Stage; window: StageWindow; evaluated: number;
     reached: number; thin: number; inputs: number; rows: Set<ClosedTrade> }>();
   const inRange = (row: ClosedTrade) => row.entryBar >= from;
-  const forwardRows = new WeakMap<readonly ClosedTrade[], ClosedTrade[]>();
-  const forward = (rows: readonly ClosedTrade[]) => {
-    let result = forwardRows.get(rows);
-    if (!result) {
-      result = rows.filter(inRange);
-      forwardRows.set(rows, result);
-    }
-    return result;
-  };
+  // Sibling Exec windows read the same Real input. Keep only the most recent
+  // parent's forward slice, since its windows are visited consecutively.
+  let realInput: readonly ClosedTrade[] | undefined;
+  let inputs: ClosedTrade[] = [];
   for (const rows of blockHistory ? Object.values(blockHistory) : [lane.trades]) {
     const stream = rows.at(-1)?.reason === "mark" ? rows.slice(0, -1) : rows;
     const counts = blockHistory ? precomputePosCounts(stream.map(row => row.net)) : lane.posCounts;
@@ -1184,12 +1179,15 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
       } : undefined,
       visit: child => {
         if (child.stage !== "exec") {
-          for (const row of forward(child.rows)) passedByStage[child.stage].add(row);
+          for (const row of child.rows) if (inRange(row)) passedByStage[child.stage].add(row);
           return;
         }
-        const inputs = forward(child.input);
+        if (child.input !== realInput) {
+          realInput = child.input;
+          inputs = child.input.filter(inRange);
+        }
         if (!inputs.length) return;
-        const exec = forward(child.rows);
+        const exec = child.rows.filter(inRange);
         projections.push({ key: child.key, realKey: child.parentKey, window: child.window, side: stream[0]!.side,
           real: inputs, exec, allExec: child.rows, execThin: child.pending.length });
         if (permitted && !permitted.has(child.key)) return;
@@ -2229,13 +2227,22 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
       const aligned =
         replayExecStage(lane, rule, historicalSelection ? posNeed0 : 0, fitEnd, directionalBlock, input.execConfirmN, stageLast, productionGrid(li), m.focus === undefined ? configsByLane[li]!.id : `${m.bases[m.focus]} · ${configsByLane[li]!.id}`, undefined, input.auditWindows);
       const execVal = statsOf(aligned.passed, equity0, true);
+      let previousReal: readonly ClosedTrade[] | undefined;
+      let realVal: SimStats | undefined;
+      let realStress: SimStats | null = null;
       const validations = aligned.projections.map(stage => {
         const useExec = Boolean(alignment && stage.exec.length >= 4);
         const rows = useExec ? stage.exec : stage.real;
-        const val = statsOf(rows, equity0, true);
-        const stress = extraCost > 0 && val.trades >= 4 ? statsOf(rows.map(trade => ({
+        const sameReal = !useExec && rows === previousReal;
+        const val = sameReal ? realVal! : statsOf(rows, equity0, true);
+        const stress = sameReal ? realStress : extraCost > 0 && val.trades >= 4 ? statsOf(rows.map(trade => ({
           ...trade, net: trade.net - notional * extraCost,
         })), equity0, true) : null;
+        if (!useExec && !sameReal) {
+          previousReal = rows;
+          realVal = val;
+          realStress = stress;
+        }
         const held = Math.min(raw.recentPf, raw.valPf, raw.fitPf, val.pf);
         const reason = raw.fail ?? (alignment >= 2 && !useExec ? "exec-validation-samples" :
           val.trades < 4 ? "validation-samples" :
