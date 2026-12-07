@@ -303,3 +303,46 @@ test("stage lineage retains unknown positions and resumes once the exact decisio
   } });
   assert.deepEqual(exec, [11]);
 });
+
+test("Exec Short 10, 15, and 20 evaluate every negative Last window independently", async () => {
+  const { EXEC_SHORT_NS, NEGATIVE_LAST_NS, stageGrid, stageProgress } = await import("./stage-tree.ts");
+  const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
+  const last = { base: 0, main: 0, real: 0, exec: 0 };
+  const grid = stageGrid([0], [0], last);
+  grid.exec.last = NEGATIVE_LAST_NS;
+  const rows = Array.from({ length: 60 }, (_, i) => ({ index: i, net: i % 2 ? -1 : 3 }));
+  const exec = new Map<string, number[]>();
+  const result = stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
+    if (lane.stage === "exec") exec.set(`${lane.window.short}/${lane.window.last}`, lane.rows.map(row => row.index));
+  } });
+  assert.equal(result.evaluated.exec, 18);
+  for (const short of EXEC_SHORT_NS) for (const last of NEGATIVE_LAST_NS) {
+    const actual = exec.get(`${short}/${last}`)!;
+    assert.ok(actual.every(index => index >= short + last));
+    if (last === 0) assert.equal(actual[0], short);
+    const isolated = new Map<string, number[]>();
+    const individual = { ...grid, exec: { ...grid.exec, short: [short], last: [last] } };
+    stageProgress(rows, "exact", rule, individual, { include: () => true, visit: lane => {
+      if (lane.stage === "exec") isolated.set(`${short}/${last}`, lane.rows.map(row => row.index));
+    } });
+    assert.deepEqual(actual, isolated.get(`${short}/${last}`));
+  }
+});
+
+test("replay range identities carry independent position geometry and retain the research override", () => {
+  const bases = ["BTC", "ETH", "SOL", "BNB"];
+  const series = bases.map((_, i) => walk(520, i === 0 ? 0.0004 : -0.0004, 100 + i));
+  const options = { bases, series, intervalMin: 30, forwardDays: 2, entryPolicy: "evidence" as const,
+    baseShortNs: [6], keepAll: true, crossProjectSignals: true,
+    positionRanges: ["Micro", "Minimal", "Short"] as const };
+  const filtered = runSim(options);
+  const expanded = runSim({ ...options, includeWeakConfigs: true });
+  assert.ok(filtered.excludedProfiles?.some(id => id.startsWith("cts-kn-momentum")));
+  assert.ok(expanded.lanes.some(lane => lane.type === "cts-kn-momentum"));
+  assert.ok(!filtered.lanes.some(lane => lane.type === "cts-kn-momentum"));
+  for (const range of options.positionRanges) {
+    const lanes = filtered.lanes.filter(lane => lane.range === range);
+    assert.ok(lanes.length > 10);
+    assert.ok(lanes.every(lane => lane.block?.forwardEvaluated && lane.id.includes(range.toLowerCase())));
+  }
+});

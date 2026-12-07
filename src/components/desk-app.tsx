@@ -643,7 +643,7 @@ function showPf(n: number | null | undefined): string {
   return n.toFixed(2);
 }
 
-const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "researchSignals", "researchPositions", "replayStopCap", "replayAutoHold", "replayHoldCapBars", "replayTightTpHoldBars", "replayTightTpAtr", "replayCostBuffer", "replayExecAligned", "replayDirectionalBlock", "replayExecConfirmN", "replayTightTpEqualVolume", "replayTightTpCostFloor", "replayQualificationSlip", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
+const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "crossProjectSignals", "replayMicro", "replayMinimal", "replayShort", "replayIncludeWeak", "stageMainLong", "stageMainShort", "stageRealLong", "stageRealShort", "stageExecLong", "researchSignals", "researchPositions", "replayStopCap", "replayAutoHold", "replayHoldCapBars", "replayTightTpHoldBars", "replayTightTpAtr", "replayCostBuffer", "replayExecAligned", "replayDirectionalBlock", "replayExecConfirmN", "replayTightTpEqualVolume", "replayTightTpCostFloor", "replayQualificationSlip", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
 
 function SimPanel({
   sim,
@@ -662,7 +662,7 @@ function SimPanel({
     <section className="flex flex-col gap-3">
       <div className="rounded-lg border border-line bg-panel p-3 text-sm leading-relaxed">
         <p>
-          The replay evaluates 30-minute BingX candles with disjoint Last-N windows and exact parent-to-child stage progression. Exec Short requires positive PF over 10 completed samples. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
+          The replay evaluates 30-minute BingX candles with disjoint Last-N windows and exact parent-to-child stage progression. Exec Short evaluates independent positive PF windows of 10, 15, and 20 completed samples. Axis sizes the qualified sleeves. The deck defaults to 120 symbols ranked by 24-hour volume. Signed orders default to the x02 simulated book.
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <button type="button" className="rounded border border-line px-3 py-1 text-xs"
@@ -707,7 +707,7 @@ function SimPanel({
           <p className="text-xs text-muted">{sim.headline}</p>
           {sim.exec && (
             <p className="text-xs text-muted">
-              Exec short {sim.exec.shortN} · {sim.exec.incoming.trades} opportunities at PF {showPf(sim.exec.incoming.pf)}
+              Exec short {sim.exec.shortWindows.join("/")} · {sim.exec.incoming.trades} opportunities at PF {showPf(sim.exec.incoming.pf)}
               {" → "}{sim.exec.passed.trades} passed at PF {showPf(sim.exec.passed.pf)}
               {" · "}{sim.exec.insufficient} lacked samples · {sim.exec.belowPf} failed PF · {sim.exec.overlap} overlapped
             </p>

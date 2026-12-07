@@ -51,6 +51,10 @@ export const DEFAULT_SETTINGS: Settings = {
   blockPauseBars: 0,
   researchSignals: 0,
   crossProjectSignals: 0,
+  replayMicro: 0,
+  replayMinimal: 0,
+  replayShort: 0,
+  replayIncludeWeak: 0,
   researchPositions: 0,
   replayStopCap: REPLAY_MAX_STOP_RATE,
   replayAutoHold: 0,
@@ -157,6 +161,9 @@ export function clampSettings(next: Settings): Settings {
   }
   s.execShortN = EXEC_SHORT_N;
   s.autoPf = Math.round(clamp(s.autoPf, 0, 1));
+  for (const key of ["replayMicro", "replayMinimal", "replayShort", "replayIncludeWeak"] as const) {
+    s[key] = Math.round(clamp(s[key], 0, 1));
+  }
   s.crossProjectSignals = Math.round(clamp(s.crossProjectSignals, 0, 1));
   s.researchSignals = Math.round(clamp(s.researchSignals, 0, 1));
   s.researchPositions = Math.round(clamp(s.researchPositions, 0, 1));
@@ -253,6 +260,10 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("stageRealShort", "Real extra Short branch (0 off)", 0, 60, 5, 0, "Windows"),
   slider("stageExecLong", "Exec extra Long branch (0 off)", 0, 60, 5, 0, "Windows"),
   slider("autoPf", "Auto PF sample adjustment", 0, 1, 1, 0, "Windows"),
+  slider("replayMicro", "Replay Micro positions", 0, 1, 1, 0, "Windows"),
+  slider("replayMinimal", "Replay Minimal positions", 0, 1, 1, 0, "Windows"),
+  slider("replayShort", "Replay Short positions", 0, 1, 1, 0, "Windows"),
+  slider("replayIncludeWeak", "Include excluded profiles for research", 0, 1, 1, 0, "Windows"),
   slider("crossProjectSignals", "Cross-project candidate signals in replay", 0, 1, 1, 0, "Windows"),
   slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),
   slider("researchPositions", "Experimental stop, target and trail grid", 0, 1, 1, 0, "Windows"),

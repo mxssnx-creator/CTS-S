@@ -1,6 +1,7 @@
-import { BASE_LONG_NS, checkStageGrid, stageGrid, stageProgress, type StageGrid, type StageWindow } from "./stage-tree.ts";
+import { isReplayProfileDisabled } from "./replay-profile-policy.ts";
+import { BASE_LONG_NS, checkStageGrid, stageGrid, stageProgress, type Stage, type StageGrid, type StageWindow } from "./stage-tree.ts";
 import { NEW_SIGNALS, PORTABLE_SIGNALS, RANGE_SIGNALS, researchDirection, type Experiment } from "./research-indications.ts";
-import { BASE_SHORT_NS, DISABLED_STAGE_LAST, evidenceAt, evidencePrefix, EXEC_SHORT_N, REPLAY_EVIDENCE, REPLAY_MAX_STOP_RATE, type EvidenceRule, type StageLast } from "./evidence.ts";
+import { BASE_SHORT_NS, DISABLED_STAGE_LAST, evidenceAt, evidencePrefix, REPLAY_EVIDENCE, REPLAY_MAX_STOP_RATE, type EvidenceRule, type StageLast } from "./evidence.ts";
 import { AXIS_PREVIOUS, BLOCK_COUNTS, BLOCK_WINDOW, coordinateAxis, evaluateBlockCounts } from "./progression.ts";
 import type { ExecReplay, SimFill, SimGate, SimHour, SimLane, SimReport, SimStage, SimStats, Side } from "./types.ts";
 import {
@@ -44,6 +45,28 @@ interface ReplayRisk {
   tightTpCostFloor?: boolean;
 }
 
+export const POSITION_RANGES = ["Micro", "Minimal", "Short"] as const;
+export type PositionRange = typeof POSITION_RANGES[number];
+interface StepBracket { range: PositionRange; target: number; stop: number; activate: number; gap: number }
+const PRICE_STEP = 0.001;
+const POSITION_GEOMETRY: Record<PositionRange, readonly { target: number; stop: number; hold: number; activate: number; gap: number }[]> = {
+  Micro: [
+    { target: 3, stop: 3, hold: 2, activate: 1, gap: 1 },
+    { target: 4, stop: 4, hold: 3, activate: 2, gap: 1 },
+    { target: 6, stop: 4, hold: 4, activate: 2, gap: 2 },
+  ],
+  Minimal: [
+    { target: 5, stop: 4, hold: 3, activate: 2, gap: 2 },
+    { target: 8, stop: 6, hold: 6, activate: 3, gap: 2 },
+    { target: 10, stop: 8, hold: 8, activate: 4, gap: 3 },
+  ],
+  Short: [
+    { target: 8, stop: 9, hold: 6, activate: 3, gap: 3 },
+    { target: 12, stop: 15, hold: 8, activate: 4, gap: 4 },
+    { target: 14, stop: 10, hold: 12, activate: 5, gap: 4 },
+  ],
+};
+
 export interface SimInput extends ReplayRisk {
   bases: string[];
   series: Candle[][];
@@ -85,6 +108,10 @@ export interface SimInput extends ReplayRisk {
   stageLast?: StageLast;
   researchSignals?: boolean;
   crossProjectSignals?: boolean;
+  auditWindows?: boolean;
+  positionRanges?: readonly PositionRange[];
+  /** Compare the measured production exclusions with the full catalog. */
+  includeWeakConfigs?: boolean;
   researchPositions?: boolean;
   autoHold?: boolean;
   autoHoldLocal?: boolean;
@@ -108,6 +135,7 @@ interface Config {
   stopAtr: number;
   tpAtr: number;
   fixedBracket?: number;
+  stepBracket?: StepBracket;
   hold: number;
   trail: ReplayTrail;
   dynRatio: number;
@@ -478,7 +506,7 @@ function isPack(type: TypeId): boolean {
 }
 
 function configs(volumeScale: number, dynDefault: number, packOnly = false, research = false,
-  researchPositions = false, autoHold = false, tightTpAtr = 2.2, autoHoldLocal = false, crossProject = false): Config[] {
+  researchPositions = false, autoHold = false, tightTpAtr = 2.2, autoHoldLocal = false, crossProject = false, positionRanges: readonly PositionRange[] = []): Config[] {
   const trails: { trail: TrailMode; dynRatio: number }[] = [
     { trail: "off", dynRatio: 0 },
     { trail: "fixed", dynRatio: 0 },
@@ -493,7 +521,8 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
     const param = cfg.param ?? 0;
     const paramBit =
       cfg.type === "sar" ? (param >= 100 ? `-flip${param - 100}` : `-af${param}`) : cfg.type === "rsi" ? `-b${param}` : cfg.type === "eff" ? `-e${param}` : "";
-    const id = `${cfg.type}-L${cfg.lookback}-${cfg.side}-s${cfg.stopAtr}-t${cfg.tpAtr}-h${cfg.hold}${cfg.fixedBracket ? `-pct${cfg.fixedBracket * 100}` : ""}${paramBit}${trailBit}`;
+    const stepBit = cfg.stepBracket ? `-${cfg.stepBracket.range.toLowerCase()}-sl${cfg.stepBracket.stop}-tp${cfg.stepBracket.target}` : "";
+    const id = `${cfg.type}-L${cfg.lookback}-${cfg.side}-s${cfg.stopAtr}-t${cfg.tpAtr}-h${cfg.hold}${cfg.fixedBracket ? `-pct${cfg.fixedBracket * 100}` : ""}${paramBit}${stepBit}${trailBit}`;
     if (ids.has(id)) return;
     ids.add(id);
     out.push({
@@ -545,6 +574,19 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
       if (type === "cts-kn-momentum") {
         for (const hold of [4, 8, 12]) push({ type, lookback, side, hold, stopAtr: 0, tpAtr: 0,
           fixedBracket: .018, trail: "off", dynRatio: 0 });
+      }
+    }
+  }
+  if (!packOnly) for (const range of positionRanges) {
+    for (const type of ["mom", "brk", "sqz", "rsi", "eff", "sar", "retest", "cts-c-donchian", "cts-ao-reclaim-confirmed"] as const) {
+      const pack = type === "rsi" || type === "eff" || type === "sar" || type === "retest";
+      const param = type === "rsi" ? 35 : type === "eff" ? 0.3 : type === "sar" ? 4 : 0;
+      const periods = pack ? [type === "rsi" ? 5 : type === "sar" ? 8 : 10] : [8, 16];
+      for (const lookback of periods) for (const side of ["long", "short"] as const) {
+        for (const { hold, target, stop, activate, gap } of POSITION_GEOMETRY[range]) for (const trail of trails) {
+          push({ type, lookback, side, hold, pack, param, stopAtr: 0, tpAtr: 0,
+            stepBracket: { range, target, stop, activate, gap }, ...trail });
+        }
       }
     }
   }
@@ -884,7 +926,7 @@ function* walkLane(
   const trades: ClosedTrade[] = [];
   const rejected: EntryRejects | undefined = collectRejects ? { invalid: 0, stopCost: 0, targetCost: 0, stopCap: 0 } : undefined;
   const cap = (n: number | undefined) => n !== undefined && Number.isInteger(n) && n > 0 ? n : Infinity;
-  const tightHold = !cfg.fixedBracket && cfg.tpAtr <= (risk.tightTpAtr ?? 2.2) ? cap(risk.tightTpHoldBars) : Infinity;
+  const tightHold = !cfg.fixedBracket && !cfg.stepBracket && cfg.tpAtr <= (risk.tightTpAtr ?? 2.2) ? cap(risk.tightTpHoldBars) : Infinity;
   const hold = Math.min(cfg.hold, cap(risk.maxHoldBars), tightHold);
   let pos: {
     base: number;
@@ -908,6 +950,7 @@ function* walkLane(
   }
   function updateTrail(current: NonNullable<typeof pos>, bar: number) {
     if (cfg.trail === "off") return;
+    if (cfg.stepBracket && Math.abs(current.peak - current.entry) < current.entry * (cfg.stepBracket.activate * PRICE_STEP + costRate)) return;
     let next: number;
     const sign = current.side === "long" ? 1 : -1;
     if (cfg.trail === "chandelier") {
@@ -918,7 +961,8 @@ function* walkLane(
       if (sign * (current.peak - current.entry) < current.baseDist) return;
       next = current.entry * (1 + sign * costRate);
     } else {
-      next = trailStop(current.side, current.entry, current.peak, current.baseDist, cfg.trail, cfg.dynRatio);
+      const gap = cfg.stepBracket ? current.entry * (cfg.stepBracket.gap * PRICE_STEP + costRate) : current.baseDist;
+      next = trailStop(current.side, current.entry, current.peak, gap, cfg.trail, cfg.dynRatio);
     }
     current.stop = tightenStop(current.side, current.stop, next);
   }
@@ -975,9 +1019,10 @@ function* walkLane(
     const minPx = entry * costRate * minDistMult;
     const scale = risk.distanceScale ?? 1;
     const fixed = cfg.fixedBracket ? cfg.fixedBracket * entry : undefined;
-    let dist = (fixed ?? cfg.stopAtr * atr) * scale;
-    let tpDist = (fixed ?? cfg.tpAtr * atr) * scale;
-    if ((cfg.pack || (risk.tightTpCostFloor && !cfg.fixedBracket && cfg.tpAtr <= (risk.tightTpAtr ?? 2.2))) && dist > 0 && (dist < minPx || tpDist < minPx)) {
+    const steps = cfg.stepBracket;
+    let dist = (steps ? entry * (steps.stop * PRICE_STEP + costRate) : fixed ?? cfg.stopAtr * atr) * scale;
+    let tpDist = (steps ? entry * (steps.target * PRICE_STEP + costRate) : fixed ?? cfg.tpAtr * atr) * scale;
+    if ((!steps && (cfg.pack || (risk.tightTpCostFloor && !cfg.fixedBracket && cfg.tpAtr <= (risk.tightTpAtr ?? 2.2)))) && dist > 0 && (dist < minPx || tpDist < minPx)) {
       const reward = tpDist / dist;
       dist = Math.max(dist, minPx);
       tpDist = Math.max(minPx * (Number.isFinite(reward) ? reward : 1.4), tpDist);
@@ -1037,7 +1082,7 @@ interface ExecProjection {
 
 export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, rule: EvidenceRule, quorum: number,
   from: number, directional: boolean, confirmN = 0, last = DISABLED_STAGE_LAST,
-  grid = stageGrid([rule.short ?? rule.last], [rule.history], last), relation = "", permitted?: ReadonlySet<string>) {
+  grid = stageGrid([rule.short ?? rule.last], [rule.history], last), relation = "", permitted?: ReadonlySet<string>, auditWindows = false) {
   const blockHistory = directional && lane.trades.some(row => row.side !== lane.trades[0]?.side) ? {
     long: lane.trades.filter(trade => trade.side === "long"),
     short: lane.trades.filter(trade => trade.side === "short"),
@@ -1055,13 +1100,30 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
   const reached = { ...evaluated };
   const shortages = { ...evaluated };
   const passedByStage = { base, main, real, exec: passed };
+  const ranking = permitted ? new Map([...permitted].map((key, rank) => [key, rank])) : null;
+  const windows = new Map<string, { stage: Stage; window: StageWindow; evaluated: number;
+    reached: number; thin: number; inputs: number; rows: Set<ClosedTrade> }>();
   const inRange = (row: ClosedTrade) => row.entryBar >= from;
   for (const rows of blockHistory ? Object.values(blockHistory) : [lane.trades]) {
     const stream = rows.at(-1)?.reason === "mark" ? rows.slice(0, -1) : rows;
     const counts = blockHistory ? precomputePosCounts(stream.map(row => row.net)) : lane.posCounts;
     if (!stream.length) continue;
     const progress = stageProgress(stream, JSON.stringify([relation, stream[0]!.side]), rule, grid, {
-      allowBase: i => (counts[i] ?? 0) >= quorum, include: inRange, confirm: confirmN, visit: child => {
+      allowBase: i => (counts[i] ?? 0) >= quorum, include: inRange, confirm: confirmN,
+      inspect: auditWindows ? (stage, window, rows, reachedCount, thin, inputCount) => {
+        const key = `${stage}:${window.long}:${window.short}:${window.last}`;
+        let audit = windows.get(key);
+        if (!audit) {
+          audit = { stage, window, evaluated: 0, reached: 0, thin: 0, inputs: 0, rows: new Set() };
+          windows.set(key, audit);
+        }
+        audit.evaluated++;
+        audit.reached += reachedCount;
+        audit.thin += thin;
+        audit.inputs += inputCount;
+        for (const row of rows) if (inRange(row)) audit.rows.add(row);
+      } : undefined,
+      visit: child => {
         if (child.stage !== "exec") {
           for (const row of child.rows) if (inRange(row)) passedByStage[child.stage].add(row);
           return;
@@ -1075,7 +1137,8 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
         for (const row of inputs) incoming.add(row);
         for (const row of exec) {
           passed.add(row);
-          if (!owners.has(row)) owners.set(row, child.key);
+          const prior = owners.get(row);
+          if (!prior || (ranking && ranking.get(child.key)! < ranking.get(prior)!)) owners.set(row, child.key);
         }
         for (const row of child.pending) pending.add(row);
         for (const row of child.rejected) rejected.add(row);
@@ -1092,7 +1155,7 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
   const chronological = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
   const stageCounts = { base: base.size, main: main.size, real: real.size };
   return { incoming: [...incoming].sort(chronological), passed: [...passed].sort(chronological),
-    insufficient, belowPf, stageCounts, projections, owners, evaluated, reached, shortages, stageRows: passedByStage };
+    insufficient, belowPf, stageCounts, projections, owners, evaluated, reached, shortages, stageRows: passedByStage, windows: [...windows.values()] };
 }
 
 function blockProgress(projections: ExecProjection[], floor: number, volumeRatio: number, pfRatio: number,
@@ -1477,6 +1540,20 @@ function statsOf(trades: { net: number; hour: number }[], equity0: number, exact
     hours: byHour.size,
     maxDd: exact ? maxDd : round2(maxDd),
   };
+}
+
+function auditRows(windows: ReturnType<typeof replayExecStage>["windows"], equity0: number) {
+  return windows.map(({ rows, ...window }) => {
+    const closes = [...rows].sort((a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar);
+    const stats = statsOf(closes, equity0, true);
+    let gains = 0;
+    let losses = 0;
+    for (const row of closes) {
+      gains += Math.max(0, row.net);
+      losses += Math.max(0, -row.net);
+    }
+    return { ...window, stats, gains, losses };
+  });
 }
 
 function stageStats(rows: ReturnType<typeof replayExecStage>["stageRows"], equity0: number) {
@@ -1929,7 +2006,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     baseShortNs.some(n => n !== 0 && !BASE_SHORT_NS.some(short => short === n))) {
     throw new Error("Base Short accepts independent windows of 6, 9, or 12 closes (0 for a control).");
   }
-  const all = configs(volumeScale, dynDefault, false, input.researchSignals, input.researchPositions, input.autoHold, input.tightTpAtr, input.autoHoldLocal, input.crossProjectSignals);
+  const all = configs(volumeScale, dynDefault, false, input.researchSignals, input.researchPositions, input.autoHold, input.tightTpAtr, input.autoHoldLocal, input.crossProjectSignals, input.positionRanges);
   const independentDirections = baseShortNs.some(n => n > 0);
   const walkConfigs = new Map<string, Config>();
   for (const cfg of all) {
@@ -1941,6 +2018,15 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
       }
     } else {
       walkConfigs.set(cfg.id, cfg);
+    }
+  }
+  const excludedProfiles: string[] = [];
+  if (evidenceRule && !input.includeWeakConfigs) {
+    for (const [id, config] of walkConfigs) {
+      if (id !== BASELINE_ID && isReplayProfileDisabled(config.type, id, intervalMin)) {
+        excludedProfiles.push(id);
+        walkConfigs.delete(id);
+      }
     }
   }
   const shortByLane: number[] = [];
@@ -2025,7 +2111,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         }) : undefined;
       const alignment = input.execAligned ?? 0;
       const aligned =
-        replayExecStage(lane, rule, posNeed0, fitEnd, directionalBlock, input.execConfirmN, stageLast, productionGrid(li), configsByLane[li]!.id);
+        replayExecStage(lane, rule, posNeed0, fitEnd, directionalBlock, input.execConfirmN, stageLast, productionGrid(li), configsByLane[li]!.id, undefined, input.auditWindows);
       const execVal = statsOf(aligned.passed, equity0, true);
       const validations = aligned.projections.map(stage => {
         const useExec = Boolean(alignment && stage.exec.length >= 4);
@@ -2064,6 +2150,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         stageReached: aligned.reached,
         stageShortages: aligned.shortages,
         stageValidationStats: stageStats(aligned.stageRows, equity0),
+        validationWindows: input.auditWindows ? auditRows(aligned.windows, equity0) : undefined,
         stageValidation: input.keepAll ? qualifiedSets.map(({ stage, val, reason }) => ({
           key: stage.key, side: stage.side, window: stage.window, real: stage.real.length,
           exec: stage.exec.length, pf: roundPf(val.pf), execThin: stage.execThin, reason,
@@ -2140,11 +2227,12 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         if (input.keepAll || candidate) lanes[index] = end;
         const rule = { ...evidenceRule, short: shortByLane[index] };
         const stage = replayExecStage(end, rule, posNeed0, preEnd, directionalBlock, input.execConfirmN, stageLast,
-          productionGrid(index), configsByLane[index]!.id, candidate?.permittedSets);
+          productionGrid(index), configsByLane[index]!.id, candidate?.permittedSets, input.auditWindows);
         const status = block.get(index)!;
         status.forwardStageEvaluated = stage.evaluated;
         status.forwardStageReached = stage.reached;
         status.stageForwardStats = stageStats(stage.stageRows, equity0);
+        if (input.auditWindows) status.forwardWindows = auditRows(stage.windows, equity0);
         status.forwardStageCounts = stage.stageCounts;
         status.forwardBaseAdmissions = stage.stageCounts.base;
         status.forwardEvaluated = true;
@@ -2246,7 +2334,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   let overlap = 0;
 
   const volumeFor = (cfg: Config) => {
-    const volume = input.tightTpEqualVolume && !cfg.fixedBracket && cfg.tpAtr <= (input.tightTpAtr ?? 2.2)
+    const volume = input.tightTpEqualVolume && !cfg.fixedBracket && !cfg.stepBracket && cfg.tpAtr <= (input.tightTpAtr ?? 2.2)
       ? Math.max(cfg.volumeRatio, input.volumeRatio ?? 0.12) : cfg.volumeRatio;
     return Math.min(1, Math.max(0.04, volume * axisVol / AXIS_VOLUME));
   };
@@ -2256,7 +2344,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
       axisVol,
       portfolio.map((c) => {
         const cfg = lanes[c.lane]!.cfg;
-        return input.tightTpEqualVolume && !cfg.fixedBracket && cfg.tpAtr <= (input.tightTpAtr ?? 2.2) ?
+        return input.tightTpEqualVolume && !cfg.fixedBracket && !cfg.stepBracket && cfg.tpAtr <= (input.tightTpAtr ?? 2.2) ?
           Math.max(cfg.volumeRatio, input.volumeRatio ?? 0.12) : cfg.volumeRatio;
       }),
     );
@@ -2443,6 +2531,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     return {
       id: configsByLane[index]!.id,
       type: lane.cfg.type,
+      range: lane.cfg.stepBracket?.range,
       preTrades: ps.trades,
       prePf: ps.pf,
       preNet: ps.net,
@@ -2483,7 +2572,8 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const incoming = [...laneBest.values()].flatMap(cand => cand.preExecRows ?? []).sort(byExit);
   const passedExec = [...laneBest.values()].flatMap(cand => cand.evidenceRows ?? []).sort(byExit);
   const exec: ExecReplay | undefined = evidenceRule ? {
-    shortN: EXEC_SHORT_N,
+    shortN: Math.min(...productionGrid(0).exec.short),
+    shortWindows: [...productionGrid(0).exec.short],
     qualifiedLanes: laneBest.size,
     incomingLanes: [...laneBest.values()].filter(cand => cand.preExecRows?.length).length,
     incoming: statsOf(incoming, equity0),
@@ -2551,6 +2641,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     bars: nBars,
     bases: [...m.bases],
     candidates,
+    excludedProfiles,
     passed,
     processed: lanes.length,
     rank: input.rankLabel || m.bases.join(" "),
