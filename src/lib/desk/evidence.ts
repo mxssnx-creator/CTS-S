@@ -35,7 +35,13 @@ export interface EvidenceRule {
 export const BASE_SHORT_NS = [6, 9, 12] as const;
 export const EXEC_SHORT_N = 10;
 export const REPLAY_MAX_STOP_RATE = 0.03;
-export const DEFAULT_PREHISTORY_DAYS = 28;
+export const DEFAULT_PREHISTORY_DAYS = 56;
+export const MAX_PREHISTORY_DAYS = 90;
+export const REPLAY_WARMUP_BARS = 48;
+
+export function replayHistoryBars(preHistoryDays: number, forwardDays: number, intervalMin: number): number {
+  return Math.max(800, Math.ceil((preHistoryDays + forwardDays) * 1440 / intervalMin) + REPLAY_WARMUP_BARS);
+}
 export const EVIDENCE_WINDOWS = { history: 16, last: 12 } as const;
 export const MAX_EVIDENCE_WINDOW = 60;
 export const REPLAY_EVIDENCE: EvidenceRule = { ...EVIDENCE_WINDOWS, minPf: 1.25, lastPf: 1.15 };

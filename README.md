@@ -20,7 +20,7 @@ Not financial advice. A stop is not a promise if the book gaps.
 
 ## Replay defaults
 
-The coordinated replay uses 120 symbols, 28 days of contiguous prehistory, and a five-day forward period. It processes independent Last-N sets in order from Base to Main, Real and Exec.
+The coordinated replay uses 120 symbols, 56 days of contiguous prehistory after indicator warm-up, and a five-day forward period. It processes independent Last-N sets in order from Base to Main, Real and Exec.
 
 | Stage | Long | Short | Negative Last |
 | --- | --- | --- | --- |
@@ -57,4 +57,4 @@ The cross-project replay switch adds a CTS-C Donchian confirmation, a CTS-A-O re
 
 The replay range switches add separate position configurations based on CTS-C's price steps and indicator variants. Each profile has its own signal, lookback, direction, bracket, hold, and trail identity. One step is 0.1% of entry. The modeled round-trip cost is added once to each protection distance; trading P&L charges the cost once. Trailing activates after its own profit threshold and can tighten only after the current bar's bracket checks.
 
-Range switches start off. The replay excludes the cross-project price-only momentum family and a set of repeatedly weak 30-minute profiles. The exact-profile exclusion applies only to the 30-minute timeframe. The research override restores excluded profiles for repeatable comparison. Signed stage eligibility uses the Exec windows above, while these position catalogs and evidence exclusions are replay controls.
+Micro, Minimal and Short are enabled in the replay defaults. Replay evaluates every enabled configuration and admits each set through its own Last-N results. Historical rankings and the previous 30-minute exclusions are available for explicit replay comparisons. Physical allocation applies account exposure and duplicate-entry controls after qualification. Signed stage eligibility uses the Exec windows above, while these position catalogs and evidence exclusions are replay controls.
