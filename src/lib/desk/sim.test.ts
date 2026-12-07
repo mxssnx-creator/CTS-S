@@ -362,3 +362,30 @@ test("default evidence allocation keeps all Last-N qualified directional configu
   }
   assert.equal(result.passed, result.lanes.filter(lane => lane.block?.qualified).length);
 });
+
+test("symbol replays finish every market and allocate exposure only after independent evidence", async () => {
+  const { stageGrid } = await import("./stage-tree.ts");
+  const bases = ["BTC", "ETH", "SOL", "BNB", "XRP"];
+  const series = bases.map((_, i) => walk(610, i === 4 ? 0 : .0015, 100 + i * 11));
+  const grid = stageGrid([0], [0], { base: 0, main: 0, real: 0, exec: 0 });
+  const result = runSim({
+    bases, series, intervalMin: 30, forwardDays: 2, entryPolicy: "evidence", stageWindows: grid,
+    baseShortNs: [0], maxConcurrent: 2, keepAll: true,
+  });
+  const coverage = result.symbolCoverage!;
+  assert.deepEqual(coverage.map(row => row.base), bases);
+  assert.ok(coverage.every(row => row.throughTs === result.toTs));
+  assert.ok(coverage.every(row => row.lanes === coverage[0]!.lanes && row.lanes > 0));
+  assert.equal(coverage.reduce((sum, row) => sum + row.lanes, 0), result.processed);
+  assert.equal(coverage.reduce((sum, row) => sum + row.execPassed, 0), result.exec!.passed.trades);
+  assert.equal(coverage.reduce((sum, row) => sum + row.allocated, 0), result.book.trades);
+  assert.ok(result.fills.length > 0);
+  assert.ok(result.fills.every(row => row.lane?.includes(row.base)));
+  for (const trade of result.fills) {
+    const alive = result.fills.filter(row => row.entryTs <= trade.entryTs && row.exitTs >= trade.entryTs);
+    assert.ok(alive.length <= 2);
+    assert.equal(new Set(alive.map(row => row.base)).size, alive.length);
+  }
+  assert.throws(() => runSim({ bases: ["BTC","BTC"], series: series.slice(0,2), intervalMin: 30,
+    entryPolicy: "evidence" }), /unique symbols/);
+});

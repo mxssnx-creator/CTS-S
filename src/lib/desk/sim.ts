@@ -114,6 +114,7 @@ export interface SimInput extends ReplayRisk {
   includeWeakConfigs?: boolean;
   /** Reproduce the historical holdout shortlist for research comparisons. */
   historicalSelection?: boolean;
+  symbolScoped?: boolean;
   researchPositions?: boolean;
   autoHold?: boolean;
   autoHoldLocal?: boolean;
@@ -149,6 +150,9 @@ interface Config {
 }
 
 interface Market {
+  focus?: number;
+  nextSignals?: Map<string, Int32Array>;
+  crossSignals?: Map<string, (Sig | null | undefined)[]>;
   bases: string[];
   t: number[];
   basketAtr: number[];
@@ -652,8 +656,19 @@ interface Sig {
   score: number;
 }
 
-function signalAt(m: Market, cfg: Config, i: number): Sig | null {
+function signalAt(m: Market, cfg: Config, i: number, sharedRanking = false): Sig | null {
   if (i < 2) return null;
+  if (cfg.type === "xsec" && m.focus !== undefined && !sharedRanking) {
+    const cache = m.crossSignals ??= new Map();
+    const key = `${cfg.lookback}:${cfg.side}`;
+    let source = cache.get(key);
+    if (!source) {
+      source = new Array<Sig | null | undefined>(m.t.length);
+      cache.set(key, source);
+    }
+    const candidate = source[i] === undefined ? source[i] = signalAt(m, cfg, i, true) : source[i];
+    return candidate?.base === m.focus ? candidate : null;
+  }
   if (cfg.pack || isPack(cfg.type)) return packAt(m, cfg, i);
   const lb = cfg.lookback;
   const rets = m.ret[lb];
@@ -798,8 +813,13 @@ function signalAt(m: Market, cfg: Config, i: number): Sig | null {
     if (pick.side === "short" && !(ef < es)) return null;
     if (cfg.side === "long" && pick.side !== "long") return null;
     if (cfg.side === "short" && pick.side !== "short") return null;
-    if (tooWild(m, pick.base, i)) return null;
+    if ((!sharedRanking && m.focus !== undefined && pick.base !== m.focus) || tooWild(m, pick.base, i)) return null;
     return pick;
+  }
+
+  if (m.focus !== undefined) {
+    const signal = one(m.focus);
+    return signal && !tooWild(m, m.focus, i) ? { base: m.focus, ...signal } : null;
   }
 
   let best: Sig | null = null;
@@ -820,7 +840,7 @@ function packAt(m: Market, cfg: Config, i: number): Sig | null {
   const med = m.basketAtr[i];
   const lb = cfg.lookback;
   let best: Sig | null = null;
-  for (let b = 0; b < m.bases.length; b++) {
+  for (let b = m.focus ?? 0; b < (m.focus === undefined ? m.bases.length : m.focus + 1); b++) {
     const atr = m.atr[b]?.[i - 1];
     const px = m.close[b]?.[i - 1];
     const ef = m.emaF[b]?.[i - 1];
@@ -950,6 +970,24 @@ function* walkLane(
     signals = new Array<Sig | null | undefined>(m.t.length);
     m.signals.set(signalKey, signals);
   }
+  let nextSignal: Int32Array | undefined;
+  if (m.focus !== undefined) {
+    const cache = m.nextSignals ??= new Map();
+    nextSignal = cache.get(signalKey);
+    if (!nextSignal) {
+      // Scan the full symbol tape once per indicator. Every geometry can
+      // then skip empty bars without skipping another symbol or the cutoff.
+      nextSignal = new Int32Array(m.t.length);
+      let nearest = last;
+      for (let b = last - 1; b >= WARMUP; b--) {
+        const signal = signals[b] = signalAt(m, cfg, b);
+        if (signal) nearest = b;
+        nextSignal[b] = nearest;
+      }
+      nextSignal[last] = last;
+      cache.set(signalKey, nextSignal);
+    }
+  }
   function updateTrail(current: NonNullable<typeof pos>, bar: number) {
     if (cfg.trail === "off") return;
     if (cfg.stepBracket && Math.abs(current.peak - current.entry) < current.entry * (cfg.stepBracket.activate * PRICE_STEP + costRate)) return;
@@ -1005,6 +1043,15 @@ function* walkLane(
       continue;
     }
     if (i === last) continue;
+    if (nextSignal) {
+      const next = nextSignal[i]!;
+      if (checkpoint !== undefined && i < checkpoint && next >= checkpoint) {
+        i = checkpoint - 1;
+        continue;
+      }
+      if (next >= last) break;
+      i = next;
+    }
     let sig = signals[i];
     if (sig === undefined) {
       sig = signalAt(m, cfg, i);
@@ -1950,17 +1997,53 @@ function indexAt(times: number[], ts: number): number {
   return Math.min(times.length - 1, Math.max(0, lo));
 }
 
-function* scanSim(input: SimInput): Generator<void, SimReport> {
+interface SymbolPass {
+  market: Market;
+  proposals: DeskTrade[];
+  baseline: ClosedTrade[];
+  execIncoming: ClosedTrade[];
+  execPassed: ClosedTrade[];
+}
+
+function allocateReplay(trades: DeskTrade[], markets: number, notional: number, cap: number, ranked = false) {
+  const turn = (trade: DeskTrade) => (trade.base + markets - trade.entryBar % markets) % markets;
+  trades.sort((a, b) => a.entryBar - b.entryBar || (ranked ?
+    (b.axisPriority ?? 0) - (a.axisPriority ?? 0) :
+    turn(a) - turn(b) || a.lane.localeCompare(b.lane)));
+  const open = new Map<number, DeskTrade>();
+  let write = 0;
+  let rejected = 0;
+  for (const trade of trades) {
+    for (const [market, position] of open) if (position.exitBar < trade.entryBar) open.delete(market);
+    const reserved = [...open.values()].reduce((total, current) => total + current.notional, 0);
+    if (open.has(trade.base) || open.size >= cap || reserved + trade.notional > notional + 1e-8) {
+      rejected++;
+      continue;
+    }
+    open.set(trade.base, trade);
+    trades[write++] = trade;
+  }
+  trades.length = write;
+  return rejected;
+}
+
+function checkSimTape(input: SimInput) {
   const intervalMin = input.intervalMin;
   if (intervalMin === 60) throw new Error("60-minute execution is disabled.");
   const reference = input.series[0];
   const span = intervalMin * 60_000;
   if (!(intervalMin > 0) || !reference?.length || input.bases.length !== input.series.length ||
-      input.series.some((rows) => rows.length !== reference.length ||
-        rows.some((bar, i) => bar.t !== reference[0]!.t + i * span))) {
-    throw new Error("Simulation requires aligned candles with no missing intervals.");
+      new Set(input.bases).size !== input.bases.length ||
+      input.series.some(rows => rows.length !== reference.length || rows.some((bar, i) => bar.t !== reference[0]!.t + i * span))) {
+    throw new Error("Simulation requires unique symbols and aligned candles with no missing intervals.");
   }
-  const m = buildMarket(input.bases, input.series);
+}
+
+function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimReport> {
+  const intervalMin = input.intervalMin;
+  const span = intervalMin * 60_000;
+  if (!scope) checkSimTape(input);
+  const m = scope?.market ?? buildMarket(input.bases, input.series);
   const nBars = m.t.length;
   const dayBars = Math.max(1, Math.round((24 * 60) / intervalMin));
   const forwardDays = input.forwardDays ?? 5;
@@ -2034,7 +2117,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     { ...input.stageWindows, base: { ...input.stageWindows.base, short: [short] } } :
     stageGrid([short], input.evidence ? [configuredEvidence.history] : BASE_LONG_NS, input.stageLast)]));
   for (const grid of stageGrids.values()) checkStageGrid(grid);
-  const productionGrid = (index: number) => stageGrids.get(shortByLane[index]!)!;
+  const productionGrid = (index: number) => stageGrids.get(shortByLane[index] ?? baseShortNs[0]!)!;
   if (Object.keys(DISABLED_STAGE_LAST).some(key => {
     const count = stageLast[key as keyof StageLast];
     return !Number.isInteger(count) || count < 0 || count > 5;
@@ -2112,7 +2195,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         }) : undefined;
       const alignment = input.execAligned ?? 0;
       const aligned =
-        replayExecStage(lane, rule, historicalSelection ? posNeed0 : 0, fitEnd, directionalBlock, input.execConfirmN, stageLast, productionGrid(li), configsByLane[li]!.id, undefined, input.auditWindows);
+        replayExecStage(lane, rule, historicalSelection ? posNeed0 : 0, fitEnd, directionalBlock, input.execConfirmN, stageLast, productionGrid(li), m.focus === undefined ? configsByLane[li]!.id : `${m.bases[m.focus]} · ${configsByLane[li]!.id}`, undefined, input.auditWindows);
       const execVal = statsOf(aligned.passed, equity0, true);
       const validations = aligned.projections.map(stage => {
         const useExec = Boolean(alignment && stage.exec.length >= 4);
@@ -2228,7 +2311,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         if (input.keepAll || candidate) lanes[index] = end;
         const rule = { ...evidenceRule, short: shortByLane[index] };
         const stage = replayExecStage(end, rule, historicalSelection ? posNeed0 : 0, preEnd, directionalBlock, input.execConfirmN, stageLast,
-          productionGrid(index), configsByLane[index]!.id, historicalSelection ? candidate?.permittedSets : undefined, input.auditWindows);
+          productionGrid(index), m.focus === undefined ? configsByLane[index]!.id : `${m.bases[m.focus]} · ${configsByLane[index]!.id}`, historicalSelection ? candidate?.permittedSets : undefined, input.auditWindows);
         const status = block.get(index)!;
         status.forwardStageEvaluated = stage.evaluated;
         status.forwardStageReached = stage.reached;
@@ -2299,11 +2382,14 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     }
   }
   m.signals.clear();
+  m.nextSignals?.clear();
   const baseFwd = baselineForwardLane.trades.filter((trade) => trade.entryBar >= preEnd);
   const bookCostDelta = costRate - bookedCostRate;
-  const baseline = statsOf(bookCostDelta === 0 ? baseFwd : baseFwd.map(trade => ({
+  const baselineRows = bookCostDelta === 0 ? baseFwd : baseFwd.map(trade => ({
     ...trade, net: trade.net + notional * bookCostDelta,
-  })), equity0);
+  }));
+  const baseline = statsOf(baselineRows, equity0);
+  if (scope) for (const row of baselineRows) scope.baseline.push(row);
   const candidates = (input.entryPolicy === "validated" || evidenceRule ? 1 : grid) * lanes.length;
 
   const families = new Map<string, GatePick>();
@@ -2393,26 +2479,15 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
         notional: notional * scale, axisPriority: set.pf });
     }
     if (evidenceRule) {
-      // A one-way venue can carry only one owned position per symbol.
-      // Resolve simultaneous signals in sleeve priority, then settle by exit.
-      const marketCount = m.bases.length;
-      const turn = (trade: DeskTrade) => (trade.base + marketCount - trade.entryBar % marketCount) % marketCount;
-      fwd.sort((a, b) => a.entryBar - b.entryBar || (historicalSelection ?
-        (b.axisPriority ?? 0) - (a.axisPriority ?? 0) :
-        turn(a) - turn(b) || a.lane.localeCompare(b.lane)));
-      const open = new Map<number, DeskTrade>();
-      let write = 0;
-      for (const trade of fwd) {
-        for (const [market, position] of open) if (position.exitBar < trade.entryBar) open.delete(market);
-        const reserved = [...open.values()].reduce((total, current) => total + current.notional, 0);
-        if (open.has(trade.base) || open.size >= (input.maxConcurrent ?? 4) || reserved + trade.notional > notional + 1e-8) {
-          overlap++;
-          continue;
+      if (scope) {
+        for (const trade of fwd) {
+          if (bookCostDelta !== 0) trade.net += trade.notional * bookCostDelta;
+          scope.proposals.push(trade);
         }
-        open.set(trade.base, trade);
-        fwd[write++] = trade;
+        fwd.length = 0;
+      } else {
+        overlap = allocateReplay(fwd, m.bases.length, notional, input.maxConcurrent ?? 4, historicalSelection);
       }
-      fwd.length = write;
     }
     fwd.sort((a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar);
     fwdStages.sort((a, b) => a.ts - b.ts || a.lane.localeCompare(b.lane));
@@ -2552,7 +2627,7 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
     const endCount = lane.trades.length;
     const axis = sequentialStages(lane.prefixWin, lane.prefixLoss, endCount, longN, shortN, lastN, minPf0, true);
     return {
-      id: configsByLane[index]!.id,
+      id: m.focus === undefined ? configsByLane[index]!.id : `${m.bases[m.focus]} · ${configsByLane[index]!.id}`,
       type: lane.cfg.type,
       range: lane.cfg.stepBracket?.range,
       preTrades: ps.trades,
@@ -2594,6 +2669,10 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   const byExit = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
   const incoming = forwardExecLedgers.flatMap(ledger => ledger.incoming).sort(byExit);
   const passedExec = forwardExecLedgers.flatMap(ledger => ledger.passed).sort(byExit);
+  if (scope) {
+    for (const row of incoming) scope.execIncoming.push(row);
+    for (const row of passedExec) scope.execPassed.push(row);
+  }
   const exec: ExecReplay | undefined = evidenceRule ? {
     shortN: Math.min(...productionGrid(0).exec.short),
     shortWindows: [...productionGrid(0).exec.short],
@@ -2685,12 +2764,72 @@ function* scanSim(input: SimInput): Generator<void, SimReport> {
   };
 }
 
+function* scanSymbols(input: SimInput): Generator<void, SimReport> {
+  if (input.entryPolicy !== "evidence" || !(input.symbolScoped ?? !input.historicalSelection)) {
+    return yield* scanSim(input);
+  }
+  checkSimTape(input);
+  const scope: SymbolPass = {
+    market: buildMarket(input.bases, input.series), proposals: [], baseline: [], execIncoming: [], execPassed: [],
+  };
+  let report: SimReport | undefined;
+  const coverage: NonNullable<SimReport["symbolCoverage"]> = [];
+  const lanes: SimLane[] = [];
+  const excluded = new Set<string>();
+  let processed = 0, passed = 0, candidates = 0, insufficient = 0, belowPf = 0, incomingLanes = 0;
+  for (const [index, base] of input.bases.entries()) {
+    scope.market.focus = index;
+    const before = scope.proposals.length;
+    const result = yield* scanSim(input, scope);
+    report ??= result;
+    processed += result.processed;
+    passed += result.passed;
+    candidates += result.candidates;
+    for (const id of result.excludedProfiles ?? []) excluded.add(id);
+    insufficient += result.exec?.insufficient ?? 0;
+    belowPf += result.exec?.belowPf ?? 0;
+    incomingLanes += result.exec?.incomingLanes ?? 0;
+    lanes.push(...result.lanes);
+    coverage.push({ base, throughTs: result.toTs, lanes: result.processed, qualified: result.passed, candidates: scope.proposals.length - before,
+      execInputs: result.exec?.incoming.trades ?? 0, execPassed: result.exec?.passed.trades ?? 0, allocated: 0 });
+    yield;
+  }
+  const result = report!;
+  const equity = input.equity ?? 10_000;
+  const barMs = input.intervalMin * 60_000;
+  const overlap = allocateReplay(scope.proposals, input.bases.length, input.notional ?? 6000, input.maxConcurrent ?? 4);
+  const byExit = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
+  const bookTrades = scope.proposals.sort(byExit);
+  const stats = statsOf(bookTrades, equity);
+  for (const trade of bookTrades) coverage[trade.base]!.allocated++;
+  const book: SimReport["book"] = { ...stats, mode: bookTrades.length ? "coordinated" : "baseline",
+    label: bookTrades.length ? `${coverage.filter(row => row.allocated > 0).length} symbols allocated` : "FLAT" };
+  const fills = (input.keepAll ? bookTrades : bookTrades.slice(-40)).map(t => ({
+    entryTs: scope.market.t[t.entryBar]!, exitTs: scope.market.t[t.exitBar]!, base: input.bases[t.base]!, side: t.side,
+    net: round2(t.net), reason: t.reason, lane: t.lane, notional: t.notional, stopRate: t.stopRate, targetRate: t.targetRate,
+  }));
+  return {
+    ...result, book, coordinated: bookTrades.length ? stats : null, candidates, passed, processed, excludedProfiles: [...excluded],
+    baseline: statsOf(scope.baseline.sort(byExit), equity), symbolCoverage: coverage,
+    exec: result.exec ? { ...result.exec, qualifiedLanes: passed, incomingLanes, insufficient, belowPf, overlap,
+      incoming: statsOf(scope.execIncoming.sort(byExit), equity), passed: statsOf(scope.execPassed.sort(byExit), equity) } : undefined,
+    equity: equityCurve(bookTrades, scope.market.t, result.fwdFromTs, result.toTs + barMs, equity),
+    hours: hourRows(bookTrades), fills, stages: [], gate: null,
+    lanes: input.keepAll ? lanes : lanes.sort((a, b) => b.fwdTrades - a.fwdTrades || b.preTrades - a.preTrades).slice(0, 16),
+    notes: [
+      `All ${coverage.length} symbols were walked through the final candle. Evidence belongs to one market, direction and exact config. Physical allocation runs once after all symbol candidates are collected.`,
+      ...result.notes.filter(note => /^(Physical allocation|Replay holds|Booked round-trip|Stage Last-N)/.test(note)),
+    ],
+    headline: `${coverage.length}/${input.bases.length} symbols processed · ${stats.trades} trades · PF ${fmtPf(stats.pf)} · ${money(stats.net)}`,
+  };
+}
+
 export function runSim(input: SimInput): SimReport {
-  return finishScan(scanSim(input));
+  return finishScan(scanSymbols(input));
 }
 
 export async function runSimAsync(input: SimInput): Promise<SimReport> {
-  const scan = scanSim(input);
+  const scan = scanSymbols(input);
   let sliceStarted = performance.now();
   for (;;) {
     const next = scan.next();
