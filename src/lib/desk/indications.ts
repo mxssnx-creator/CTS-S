@@ -179,14 +179,15 @@ export function resampleCandles<T extends Bar>(bars: T[], fromMin: number, toMin
 }
 
 /** Live mid buffer. Same RSI-extreme momentum and efficiency rules, on whatever prints we already have. */
-export function indicationFromMids(mids: number[]): { side: Side; score: number; kind: string } | null {
-  if (mids.length < 12) return null;
+export function indicationsFromMids(mids: number[]): { side: Side; score: number; kind: string }[] {
+  if (mids.length < 12) return [];
+  const found: { side: Side; score: number; kind: string }[] = [];
   const rsi = wilderRsi(mids, 8);
   const prev = rsi[rsi.length - 2];
   const now = rsi[rsi.length - 1];
   if (Number.isFinite(prev) && Number.isFinite(now)) {
-    if (prev! <= 35 && now! > 35) return { side: "long", score: (now! - 35) / 100, kind: "rsi" };
-    if (prev! >= 65 && now! < 65) return { side: "short", score: (65 - now!) / 100, kind: "rsi" };
+    if (prev! <= 35 && now! > 35) found.push({ side: "long", score: (now! - 35) / 100, kind: "rsi" });
+    if (prev! >= 65 && now! < 65) found.push({ side: "short", score: (65 - now!) / 100, kind: "rsi" });
   }
   const er = efficiencyRatio(mids, 8);
   const e = er[er.length - 1];
@@ -194,10 +195,14 @@ export function indicationFromMids(mids: number[]): { side: Side; score: number;
   const last = mids[mids.length - 1];
   if (Number.isFinite(e) && base && base > 0 && last && last > 0) {
     const chg = last / base - 1;
-    if (e! >= 0.3 && chg > 0.001) return { side: "long", score: e!, kind: "eff" };
-    if (e! >= 0.3 && chg < -0.001) return { side: "short", score: e!, kind: "eff" };
+    if (e! >= 0.3 && chg > 0.001) found.push({ side: "long", score: e!, kind: "eff" });
+    if (e! >= 0.3 && chg < -0.001) found.push({ side: "short", score: e!, kind: "eff" });
   }
-  return null;
+  return found;
+}
+
+export function indicationFromMids(mids: number[]) {
+  return indicationsFromMids(mids)[0] ?? null;
 }
 
 /**
@@ -205,9 +210,8 @@ export function indicationFromMids(mids: number[]): { side: Side; score: number;
  * 1m enters only when the last closed 5m and 15m bars agree. 15m can enter when 30m agrees.
  * The open minute must already have been dropped by the caller.
  */
-export function packSideFromBars(bars: Bar[]): { side: Side; score: number; kind: string } | null {
-  if (bars.length < 80) return null;
-  const frames = [1, 5, 15, 30] as const;
+export function packSidesFromBars(bars: Bar[]): { side: Side; score: number; kind: string }[] {
+  if (bars.length < 80) return [];
   const dirOf = (frame: number): Side | null => {
     const rows = resampleCandles(bars, 1, frame);
     if (rows.length < 12) return null;
@@ -243,11 +247,17 @@ export function packSideFromBars(bars: Bar[]): { side: Side; score: number; kind
   const five = dirOf(5);
   const fifteen = dirOf(15);
   const thirty = dirOf(30);
+  const found: { side: Side; score: number; kind: string }[] = [];
   if (one && one === five && one === fifteen) {
-    return { side: one, score: thirty === one ? 0.9 : 0.7, kind: thirty === one ? "mtf 1+5+15+30" : "mtf 1+5+15" };
+    if (thirty === one) found.push({ side: one, score: 0.9, kind: "mtf 1+5+15+30" });
+    found.push({ side: one, score: 0.7, kind: "mtf 1+5+15" });
   }
-  if (fifteen && fifteen === thirty) return { side: fifteen, score: 0.6, kind: "mtf 15+30" };
-  return null;
+  if (fifteen && fifteen === thirty) found.push({ side: fifteen, score: 0.6, kind: "mtf 15+30" });
+  return found;
+}
+
+export function packSideFromBars(bars: Bar[]) {
+  return packSidesFromBars(bars)[0] ?? null;
 }
 
 /** Wilder directional movement. Each index uses only bars through that index. */

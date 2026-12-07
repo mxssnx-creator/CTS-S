@@ -1,5 +1,5 @@
 import { clearsNeutral, effectiveMinPf } from "./coords.ts";
-import { BASE_SHORT_NS, evidencePrefix, evidenceWindowPf, negativeLastAt, type EvidenceRule, type StageLast } from "./evidence.ts";
+import { BASE_SHORT_NS, evidencePrefix, evidenceWindowPf, type EvidenceRule, type StageLast } from "./evidence.ts";
 
 export const STAGES = ["base", "main", "real", "exec"] as const;
 export type Stage = typeof STAGES[number];
@@ -15,7 +15,7 @@ export interface StageLane<T> {
   parentKey: string;
   stage: Stage;
   window: StageWindow;
-  rows: T[];
+  rows: readonly T[];
   input: readonly T[];
   pending: readonly T[];
   rejected: readonly T[];
@@ -51,22 +51,32 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
   visit: (lane: StageLane<T>) => void;
   confirm?: number;
   candidate?: T;
-  inspect?: (stage: Stage, window: StageWindow, rows: T[], visits: number, thin: number, inRange: number) => void;
+  inspect?: (stage: Stage, window: StageWindow, rows: readonly T[], visits: number, thin: number, inRange: number) => void;
 }) {
   const evaluated = { base: 0, main: 0, real: 0, exec: 0 };
   const reached = { base: 0, main: 0, real: 0, exec: 0 };
   const insufficient = { base: 0, main: 0, real: 0, exec: 0 };
   // Each parent is walked once per configured policy. Its branches retain row
   // references, and a branch with no admissions never creates descendants.
-  function visit(parent: readonly T[], parentKey: string, depth: number) {
+  function visit(parent: readonly T[], parentKey: string, depth: number, sharedPrefix?: ReturnType<typeof evidencePrefix>) {
     const stage = STAGES[depth]!;
     if (parent.length === 0) return;
-    const prefix = evidencePrefix(parent.map(row => row.net));
+    const prefix = sharedPrefix ?? evidencePrefix(parent.map(row => row.net));
     const { long, short, last } = grid[stage];
+    const confirm = stage === "exec" ? options.confirm ?? 0 : 0;
+    const allow = depth === 0 ? options.allowBase : undefined;
     for (const l of long) for (const s of short) for (const n of last) {
       const required = l + s + n;
       evaluated[stage]++;
       const key = `${parentKey}/${stage}:${l}:${s}:${n}`;
+      const window = { long: l, short: s, last: n };
+      if (!required && !allow && !confirm) {
+        reached[stage]++;
+        if (options.inspect) options.inspect(stage, window, parent, 1, 0, parent.filter(options.include).length);
+        options.visit({ key, parentKey, stage, window, rows: parent, input: parent, pending: [], rejected: [] });
+        if (stage !== "exec" && (!options.candidate || parent.at(-1) === options.candidate)) visit(parent, key, depth + 1, prefix);
+        continue;
+      }
       let thin = 0;
       let inRange = 0;
       const rows: T[] = [];
@@ -76,17 +86,17 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       let gains = 0;
       let losses = 0;
       let unknown = 0;
-      const confirm = stage === "exec" ? options.confirm ?? 0 : 0;
       const longFloor = effectiveMinPf(rule.minPf, l, rule.autoPf ?? false, rule.autoMargin);
       const shortFloor = effectiveMinPf(rule.lastPf, s, rule.autoPf ?? false, rule.autoMargin);
+      const lastFloor = effectiveMinPf(rule.lastPf, n, rule.autoPf ?? false, rule.autoMargin);
       const confirmFloor = effectiveMinPf(rule.lastPf, confirm, rule.autoPf ?? false, rule.autoMargin);
       for (let i = 0; i < parent.length; i++) {
         const row = parent[i]!;
-        if (depth === 0 && options.allowBase && !options.allowBase(i)) continue;
-        const included = options.include(row);
-        if (included) inRange++;
+        if (allow && !allow(i)) continue;
+        const reported = options.include(row);
+        if (reported) inRange++;
         if (i < required) {
-          if (included) {
+          if (reported) {
             insufficient[stage]++;
             thin++;
             if (stage === "exec") pending.push(row);
@@ -103,11 +113,11 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
           (stage !== "exec" || prefix.wins[shortEnd]! - prefix.wins[shortStart]! >= 2) &&
           (stage !== "base" || (prefix.wins[shortEnd]! - prefix.wins[shortStart]! >= 2 &&
             prefix.losses[shortEnd]! - prefix.losses[shortStart]! >= 1)));
-        const core = longOk && shortOk && negativeLastAt(prefix, i, n, rule.lastPf, rule.autoPf, rule.autoMargin);
+        const core = longOk && shortOk && (!n || clearsNeutral(evidenceWindowPf(prefix, shortEnd, i, true), lastFloor));
         if (core) {
           if (!confirm || (confirmations.length >= confirm && unknown === 0 && gains > 0 && gains >= confirmFloor * losses)) rows.push(row);
-          else if (included && confirmations.length < confirm) { insufficient[stage]++; thin++; pending.push(row); }
-          else if (included) rejected.push(row);
+          else if (reported && confirmations.length < confirm) { insufficient[stage]++; thin++; pending.push(row); }
+          else if (reported) rejected.push(row);
           if (confirm) {
             const older = confirmations.length >= confirm ? confirmations[confirmations.length - confirm]! : 0;
             unknown += Number(!Number.isFinite(row.net)) - Number(!Number.isFinite(older));
@@ -117,10 +127,9 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
             losses += Math.max(0, -add) - Math.max(0, -remove);
             confirmations.push(row.net);
           }
-        } else if (stage === "exec" && included) rejected.push(row);
+        } else if (stage === "exec" && reported) rejected.push(row);
       }
       if (rows.length) reached[stage]++;
-      const window = { long: l, short: s, last: n };
       options.inspect?.(stage, window, rows, Number(rows.length > 0), thin, inRange);
       if (rows.length || stage === "exec") options.visit({ key, parentKey, stage, window,
         rows, input: parent, pending, rejected });
