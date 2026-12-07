@@ -3,6 +3,7 @@ import test from "node:test";
 import { floorToContract, hedgeLeg, orderIdFromText, bingxBookOf, readBingxBalance, bingxMarketOrder, settledBingxFill } from "./venues.server.ts";
 import { loadSwapHistory, loadTradeNames } from "./history.server.ts";
 import { BASES } from "./types.ts";
+import { replayHistoryBars } from "./evidence.ts";
 
 test("x02 is the default signed book and hedge legs match the open side", () => {
   assert.equal(bingxBookOf(1), "x02");
@@ -67,6 +68,7 @@ test("the live roster starts all 120 open contracts before awaiting hourly ranks
 test("replay backfills beyond the hourly ranking pool when ranked names lack history", async (t) => {
   const recent = Array.from({ length: 60 }, (_, i) => `RECENT${i}`);
   const eligible = [...BASES, "RESERVE"];
+  const historyBars = replayHistoryBars(2, 1, 30);
   let now = (Math.floor(Date.now() / 3_600_000) - 24) * 3_600_000;
   t.mock.method(Date, "now", () => (now += 2_000));
   t.mock.method(globalThis, "fetch", async (input: string) => {
@@ -83,16 +85,16 @@ test("replay backfills beyond the hourly ranking pool when ranked names lack his
     const base = url.searchParams.get("symbol")!.slice(0, -5);
     const end = Number(url.searchParams.get("endTime"));
     if (hourly) assert.notEqual(base, "RESERVE");
-    const count = hourly ? 2 : eligible.includes(base) ? 192 : 0;
+    const count = hourly ? 2 : eligible.includes(base) ? historyBars : 0;
     const data = Array.from({ length: count }, (_, i) => ({
       time: end - (count - i - 1) * (hourly ? 3_600_000 : 1_800_000), open: 100, close: 101, high: 102, low: 99,
     }));
     return Response.json({ code: 0, data });
   });
   const result = await loadSwapHistory({ symbolCount: 9, rankMode: "chg1h", preHistoryDays: 2, forwardDays: 1, includePack: false });
-  assert.ok("bases" in result);
+  assert.ok("bases" in result, "error" in result ? result.error : undefined);
   assert.deepEqual(result.bases, eligible);
-  assert.ok(result.series.every(rows => rows.length === 192));
+  assert.ok(result.series.every(rows => rows.length === historyBars));
 });
 
 test("signed orders use settled executions instead of requested quantity or resting prices", () => {
