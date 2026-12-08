@@ -1,13 +1,26 @@
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { signalProfiles, observeMinute, directionFor } from './signals.mjs'
+import { signalProfiles, signalProfile, observeMinute, directionFor } from './signals.mjs'
+import { loadPresetPack } from './presets.mjs'
 
-const [, , directory, output, mode] = process.argv
+const [, , directory, output, mode, selection = 'full'] = process.argv
 if (!directory || !output || !['archive', 'breadth'].includes(mode)) {
-  throw new Error('Usage: node replay.mjs <candle-directory> <result.json> <archive|breadth>')
+  throw new Error('Usage: node replay.mjs <candle-directory> <result.json> <archive|breadth> [full|micro|top100|micro+top100]')
 }
-const minute = 60_000, day = 1440 * minute
-const profiles = signalProfiles()
+const minute = 60_000
+const presets = selection === 'full' ? undefined : loadPresetPack(selection)
+const profiles = presets
+  ? [...new Set(presets.map(preset => preset.profile))].map(signalProfile)
+  : signalProfiles()
+const presetGroups = new Map()
+for (const preset of presets ?? []) {
+  const { range, targetFraction, stopFraction, holdMinutes } = preset.bracket
+  const key = JSON.stringify([preset.profile, range, targetFraction, stopFraction, holdMinutes])
+  const group = presetGroups.get(key) ?? []
+  group.push(preset)
+  presetGroups.set(key, group)
+}
+const profileIndex = new Map(profiles.map((profile, index) => [profile.id, index]))
 const ranges = [['Micro', .003, .003, 15], ['Minimal', .006, .004, 30],
   ['Short', .012, .009, 60], ['Low-Range', .004, .004, 24]]
 const costs = [0.0011, 0.0016]
@@ -43,12 +56,12 @@ function directionalTapes(bars, signals, target, stop, hold, start) {
   return output
 }
 
-function score(tape, fold, cost) {
+function score(tape, fold, cost, choice = windows, floor = { long: 1.25, short: 1.15, negativeLast: 1.15 }) {
   const [, from, end] = fold
   const gain = [0], loss = [0]
   let visible = 0
-  const results = windows.map(() => ({ n: 0, gain: 0, loss: 0, dd: 0, activeHours: 0, positiveHours: 0 }))
-  const equity = windows.map(() => ({ net: 0, peak: 0, hours: new Map() }))
+  const results = choice.map(() => ({ n: 0, gain: 0, loss: 0, dd: 0, activeHours: 0, positiveHours: 0 }))
+  const equity = choice.map(() => ({ net: 0, peak: 0, hours: new Map() }))
   const pfBlock = (start, end, reverse) => {
     const g = gain[end] - gain[start], l = loss[end] - loss[start]
     return reverse ? pf(l, g) : pf(g, l)
@@ -62,11 +75,11 @@ function score(tape, fold, cost) {
       loss.push(loss.at(-1) + Math.max(-prevNet, 0))
     }
     if (entry < from) continue
-    windows.forEach(([long, short, last], index) => {
+    choice.forEach(([long, short, last], index) => {
       const beforeLast = visible - last, beforeShort = beforeLast - short, beforeLong = beforeShort - long
-      if (beforeLong < 0 || pfBlock(beforeLong, beforeShort, false) < 1.25 ||
-          pfBlock(beforeShort, beforeLast, false) < 1.15 ||
-          (last && pfBlock(beforeLast, visible, true) < 1.15)) return
+      if (beforeLong < 0 || pfBlock(beforeLong, beforeShort, false) < floor.long ||
+          pfBlock(beforeShort, beforeLast, false) < floor.short ||
+          (last && pfBlock(beforeLast, visible, true) < floor.negativeLast)) return
       const out = results[index], track = equity[index]
       out.n++
       out.gain += Math.max(net, 0)
@@ -112,20 +125,39 @@ for (const file of files) {
     })
   })
   const results = {}
-  for (const [profileIndex, tape] of signals.entries()) {
-    for (const [name, target, stop, hold] of ranges) {
+  if (presets) {
+    for (const group of presetGroups.values()) {
+      const first = group[0]
+      const { targetFraction, stopFraction, holdMinutes } = first.bracket
+      const tape = signals[profileIndex.get(first.profile)]
       folds.forEach((fold, f) => {
-        directionalTapes(bars, tape, target, stop, hold, fold[0]).forEach((sideTape, side) => {
-          costs.forEach((cost, c) => {
-            score(sideTape, fold, cost).forEach((item, w) => {
-              if (item.n) (results[[profileIndex, name, side, c, w].join('|')] ??= {})[f] = item
+        const directional = directionalTapes(bars, tape, targetFraction, stopFraction, holdMinutes, fold[0])
+        for (const preset of group) {
+          const index = preset.direction === 'long' ? 1 : 0
+          const { base } = preset
+          for (const cost of preset.costFractions) {
+            const [item] = score(directional[index], fold, cost, [[base.long, base.short, base.negativeLast]], base.floor)
+            if (item.n) (results[[preset.id, cost].join('|')] ??= {})[f] = item
+          }
+        }
+      })
+    }
+  } else {
+    for (const [profileIndex, tape] of signals.entries()) {
+      for (const [name, target, stop, hold] of ranges) {
+        folds.forEach((fold, f) => {
+          directionalTapes(bars, tape, target, stop, hold, fold[0]).forEach((sideTape, side) => {
+            costs.forEach((cost, c) => {
+              score(sideTape, fold, cost).forEach((item, w) => {
+                if (item.n) (results[[profileIndex, name, side, c, w].join('|')] ??= {})[f] = item
+              })
             })
           })
         })
-      })
+      }
     }
   }
   entries.push({ symbol, folds: folds.map(fold => fold.map(i => new Date(o + i * minute).toISOString())), results })
   console.log(symbol, Object.keys(results).length)
 }
-writeFileSync(output, JSON.stringify({ profiles, ranges, costs, windows, entries }))
+writeFileSync(output, JSON.stringify(presets ? { selection, presets, entries } : { profiles, ranges, costs, windows, entries }))
