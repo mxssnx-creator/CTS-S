@@ -45,7 +45,7 @@ interface ReplayRisk {
   tightTpCostFloor?: boolean;
 }
 
-export const POSITION_RANGES = ["Micro", "Minimal", "Short"] as const;
+export const POSITION_RANGES = ["Micro", "Minimal", "Short", "LowRange"] as const;
 export type PositionRange = typeof POSITION_RANGES[number];
 interface StepBracket { range: PositionRange; target: number; stop: number; activate: number; gap: number }
 const PRICE_STEP = 0.001;
@@ -59,6 +59,11 @@ const POSITION_GEOMETRY: Record<PositionRange, readonly { target: number; stop: 
     { target: 5, stop: 4, hold: 3, activate: 2, gap: 2 },
     { target: 8, stop: 6, hold: 6, activate: 3, gap: 2 },
     { target: 10, stop: 8, hold: 8, activate: 4, gap: 3 },
+  ],
+  LowRange: [
+    { target: 4, stop: 3, hold: 4, activate: 2, gap: 1 },
+    { target: 6, stop: 4, hold: 6, activate: 2, gap: 2 },
+    { target: 8, stop: 6, hold: 8, activate: 3, gap: 2 },
   ],
   Short: [
     { target: 8, stop: 9, hold: 6, activate: 3, gap: 3 },
@@ -584,8 +589,17 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
       }
     }
   }
+  const rangeIndications = new Set<TypeId>(["mom", "brk", "sqz", "rsi", "eff", "sar", "retest",
+    "cts-c-donchian", "cts-ao-reclaim-confirmed"]);
+  if (crossProject) for (const type of PORTABLE_SIGNALS) rangeIndications.add(type);
+  if (research) {
+    rangeIndications.add("rev");
+    for (const type of NEW_SIGNALS) {
+      if (!PORTABLE_SIGNALS.some(port => port === type) || crossProject) rangeIndications.add(type);
+    }
+  }
   if (!packOnly) for (const range of positionRanges) {
-    for (const type of ["mom", "brk", "sqz", "rsi", "eff", "sar", "retest", "cts-c-donchian", "cts-ao-reclaim-confirmed"] as const) {
+    for (const type of rangeIndications) {
       const pack = type === "rsi" || type === "eff" || type === "sar" || type === "retest";
       const param = type === "rsi" ? 35 : type === "eff" ? 0.3 : type === "sar" ? 4 : 0;
       const periods = pack ? [type === "rsi" ? 5 : type === "sar" ? 8 : 10] : [8, 16];

@@ -69,6 +69,7 @@ export interface Settings {
   replayMicro: number;
   replayMinimal: number;
   replayShort: number;
+  replayLowRange: number;
   researchPositions: number;
   replayStopCap: number;
   replayAutoHold: number;

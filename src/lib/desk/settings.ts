@@ -54,6 +54,7 @@ export const DEFAULT_SETTINGS: Settings = {
   replayMicro: 1,
   replayMinimal: 1,
   replayShort: 1,
+  replayLowRange: 0,
   researchPositions: 0,
   replayStopCap: REPLAY_MAX_STOP_RATE,
   replayAutoHold: 0,
@@ -160,7 +161,7 @@ export function clampSettings(next: Settings): Settings {
   }
   s.execShortN = EXEC_SHORT_N;
   s.autoPf = Math.round(clamp(s.autoPf, 0, 1));
-  for (const key of ["replayMicro", "replayMinimal", "replayShort"] as const) {
+  for (const key of ["replayMicro", "replayMinimal", "replayShort", "replayLowRange"] as const) {
     s[key] = Math.round(clamp(s[key], 0, 1));
   }
   s.crossProjectSignals = Math.round(clamp(s.crossProjectSignals, 0, 1));
@@ -261,6 +262,7 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("autoPf", "Auto PF sample adjustment", 0, 1, 1, 0, "Windows"),
   slider("replayMicro", "Replay Micro positions", 0, 1, 1, 0, "Windows"),
   slider("replayMinimal", "Replay Minimal positions", 0, 1, 1, 0, "Windows"),
+  slider("replayLowRange", "Replay Low-Range candidates", 0, 1, 1, 0, "Windows"),
   slider("replayShort", "Replay Short positions", 0, 1, 1, 0, "Windows"),
   slider("crossProjectSignals", "Cross-project candidate signals in replay", 0, 1, 1, 0, "Windows"),
   slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),

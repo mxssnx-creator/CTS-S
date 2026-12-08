@@ -351,15 +351,17 @@ test("replay range identities carry independent position geometry and retain the
   const series = bases.map((_, i) => walk(520, i === 0 ? 0.0004 : -0.0004, 100 + i));
   const options = { bases, series, intervalMin: 30, forwardDays: 2, entryPolicy: "evidence" as const,
     baseShortNs: [6], keepAll: true, crossProjectSignals: true,
-    positionRanges: ["Micro", "Minimal", "Short"] as const };
+    positionRanges: ["Micro", "Minimal", "Short", "LowRange"] as const };
   const filtered = runSim({ ...options, includeWeakConfigs: false });
-  const expanded = runSim(options);
+  const expanded = runSim({ ...options, researchSignals: true });
   assert.ok(filtered.excludedProfiles?.some(id => id.startsWith("cts-kn-momentum")));
   assert.ok(expanded.lanes.some(lane => lane.type === "cts-kn-momentum"));
   assert.ok(!filtered.lanes.some(lane => lane.type === "cts-kn-momentum"));
   for (const range of options.positionRanges) {
     const lanes = filtered.lanes.filter(lane => lane.range === range);
     assert.ok(lanes.length > 10);
+    for (const type of ["mom", "brk", "rev"]) assert.ok(expanded.lanes.some(lane => lane.range === range && lane.type === type));
+    assert.ok(expanded.lanes.some(lane => lane.range === range && lane.type === "cts-kn-momentum"));
     assert.ok(lanes.every(lane => lane.block?.forwardEvaluated && lane.id.includes(range.toLowerCase())));
   }
 });
