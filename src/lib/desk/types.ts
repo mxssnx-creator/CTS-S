@@ -323,6 +323,7 @@ export interface SimLane {
     forwardSignals: number;
     forwardEvaluated: boolean;
     exec?: SimStats;
+    execEnd?: ExecReplay["end"];
     stressValidationPf?: number;
     execValidationTrades?: number;
     execValidationPf?: number;
@@ -380,6 +381,7 @@ export interface SimGate {
 }
 
 export interface ExecReplay {
+  end?: { short: number; candidates: number; insufficient: number; belowPf: number };
   shortN: number;
   shortWindows: number[];
   qualifiedLanes: number;

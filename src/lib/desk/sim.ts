@@ -1,7 +1,7 @@
 import { isReplayProfileDisabled } from "./replay-profile-policy.ts";
 import { BASE_LONG_NS, checkStageGrid, stageGrid, stageProgress, type Stage, type StageGrid, type StageWindow } from "./stage-tree.ts";
 import { NEW_SIGNALS, PORTABLE_SIGNALS, RANGE_SIGNALS, researchDirection, type Experiment } from "./research-indications.ts";
-import { BASE_SHORT_NS, DISABLED_STAGE_LAST, evidenceAt, evidencePrefix, REPLAY_EVIDENCE, REPLAY_MAX_STOP_RATE, REPLAY_WARMUP_BARS, type EvidenceRule, type StageLast } from "./evidence.ts";
+import { BASE_SHORT_NS, DEFAULT_MIN_PF, DISABLED_STAGE_LAST, EXEC_END_SHORT_N, evidenceAt, evidencePrefix, REPLAY_EVIDENCE, REPLAY_MAX_STOP_RATE, REPLAY_WARMUP_BARS, type EvidenceRule, type StageLast } from "./evidence.ts";
 import { AXIS_PREVIOUS, BLOCK_COUNTS, BLOCK_WINDOW, coordinateAxis, evaluateBlockCounts } from "./progression.ts";
 import type { ExecReplay, SimFill, SimGate, SimHour, SimLane, SimReport, SimStage, SimStats, Side } from "./types.ts";
 import {
@@ -1156,6 +1156,8 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
   const owners = new Map<ClosedTrade, string>();
   const pending = new Set<ClosedTrade>();
   const rejected = new Set<ClosedTrade>();
+  const endCandidates = new Set<ClosedTrade>();
+  const endRejected = new Set<ClosedTrade>();
   const base = new Set<ClosedTrade>();
   const main = new Set<ClosedTrade>();
   const real = new Set<ClosedTrade>();
@@ -1178,6 +1180,11 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
     if (!stream.length) continue;
     const progress = stageProgress(stream, JSON.stringify([relation, stream[0]!.side]), rule, grid, {
       allowAfterBase: quorum > 0 ? i => (counts[i] ?? 0) >= quorum : undefined, include: inRange, confirm: confirmN,
+      inspectEnd: confirmN ? (key, row, outcome) => {
+        if (permitted && !permitted.has(key)) return;
+        endCandidates.add(row);
+        if (outcome === "below-pf") endRejected.add(row);
+      } : undefined,
       inspect: auditWindows ? (stage, window, rows, reachedCount, thin, inputCount) => {
         const key = `${stage}:${window.long}:${window.short}:${window.last}`;
         let audit = windows.get(key);
@@ -1225,7 +1232,10 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
   const insufficient = [...pending].filter(row => !passed.has(row) && !rejected.has(row)).length;
   const chronological = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
   const stageCounts = { base: base.size, main: main.size, real: real.size };
-  return { incoming: [...incoming].sort(chronological), passed: [...passed].sort(chronological),
+  const endBelowPf = [...endRejected].filter(row => !passed.has(row)).length;
+  const end = confirmN ? { short: confirmN, candidates: endCandidates.size, belowPf: endBelowPf,
+    insufficient: endCandidates.size - passed.size - endBelowPf } : undefined;
+  return { end, incoming: [...incoming].sort(chronological), passed: [...passed].sort(chronological),
     insufficient, belowPf, stageCounts, projections, owners, evaluated, reached, shortages, stageRows: passedByStage, windows: [...windows.values()] };
 }
 
@@ -2071,6 +2081,17 @@ export function allocateReplay(trades: DeskTrade[], markets: number, notional: n
   return { allocation, overlap: allocation.duplicate + allocation.occupied + allocation.concurrent + allocation.notional };
 }
 
+function summarizeEnd(short: number, rows: ExecReplay["end"][]): ExecReplay["end"] {
+  if (!short) return undefined;
+  const total = { short, candidates: 0, insufficient: 0, belowPf: 0 };
+  for (const row of rows) {
+    total.candidates += row?.candidates ?? 0;
+    total.insufficient += row?.insufficient ?? 0;
+    total.belowPf += row?.belowPf ?? 0;
+  }
+  return total;
+}
+
 function checkSimTape(input: SimInput) {
   const intervalMin = input.intervalMin;
   if (intervalMin === 60) throw new Error("60-minute execution is disabled.");
@@ -2106,7 +2127,7 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   const costRate = positionCostRate(taker, maker, qualificationSlip);
   const notional = input.notional ?? 6000;
   const equity0 = input.equity ?? 10_000;
-  const minPf0 = input.minPf ?? 1.15;
+  const minPf0 = input.minPf ?? DEFAULT_MIN_PF;
   const ratio = input.pfOrderRatio ?? 4;
   const volumeScale = (input.volumeRatio ?? 0.12) / 0.12;
   const dynDefault = input.dynRatio ?? 0.4;
@@ -2171,7 +2192,8 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     axes.some(n => !AXIS_PREVIOUS.some(valid => valid === n))) throw new Error("Invalid Axis Previous windows.");
   const directionalBlock = (input.directionalBlock ?? false) || independentDirections || Object.values(stageLast).some(Boolean);
   const risk = evidenceRule && input.maxStopRate === undefined ? { ...input, maxStopRate: REPLAY_MAX_STOP_RATE } : input;
-  if (!Number.isInteger(input.execConfirmN ?? 0) || (input.execConfirmN ?? 0) < 0 || (input.execConfirmN ?? 0) > 24) {
+  const endShort = input.execConfirmN ?? EXEC_END_SHORT_N;
+  if (!Number.isInteger(endShort) || endShort < 0 || endShort > 24) {
     throw new Error("Exec confirmation must be a window of 0–24 samples.");
   }
   const buffer = input.validationCostBuffer ?? 0;
@@ -2215,7 +2237,7 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   const laneBest = new Map<number, GatePick>();
   const historicalSelection = input.historicalSelection === true;
   const axisEntries = new Map<number, Map<ClosedTrade, { key: string; pf: number }>>();
-  const forwardExecLedgers: { incoming: ClosedTrade[]; passed: ClosedTrade[]; insufficient: number; belowPf: number }[] = [];
+  const forwardExecLedgers: { incoming: ClosedTrade[]; passed: ClosedTrade[]; insufficient: number; belowPf: number; end?: ExecReplay["end"] }[] = [];
   const block = new Map<number, NonNullable<SimLane["block"]>>();
   const eligible: number[] = [];
   lanes.forEach((lane, idx) => {
@@ -2239,7 +2261,7 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
         }) : undefined;
       const alignment = input.execAligned ?? 0;
       const aligned =
-        replayExecStage(lane, rule, historicalSelection ? posNeed0 : 0, fitEnd, directionalBlock, input.execConfirmN, stageLast, productionGrid(li), m.focus === undefined ? configsByLane[li]!.id : `${m.bases[m.focus]} · ${configsByLane[li]!.id}`, undefined, input.auditWindows);
+        replayExecStage(lane, rule, historicalSelection ? posNeed0 : 0, fitEnd, directionalBlock, endShort, stageLast, productionGrid(li), m.focus === undefined ? configsByLane[li]!.id : `${m.bases[m.focus]} · ${configsByLane[li]!.id}`, undefined, input.auditWindows);
       const execVal = statsOf(aligned.passed, equity0, true);
       let previousReal: readonly ClosedTrade[] | undefined;
       let realVal: SimStats | undefined;
@@ -2362,9 +2384,10 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
       for (const index of indices) {
         let candidate = laneBest.get(index);
         const rule = { ...evidenceRule, short: shortByLane[index] };
-        const stage = replayExecStage(end, rule, historicalSelection ? posNeed0 : 0, preEnd, directionalBlock, input.execConfirmN, stageLast,
+        const stage = replayExecStage(end, rule, historicalSelection ? posNeed0 : 0, preEnd, directionalBlock, endShort, stageLast,
           productionGrid(index), m.focus === undefined ? configsByLane[index]!.id : `${m.bases[m.focus]} · ${configsByLane[index]!.id}`, historicalSelection ? candidate?.permittedSets : undefined, input.auditWindows);
         const status = block.get(index)!;
+        status.execEnd = stage.end;
         status.forwardStageEvaluated = stage.evaluated;
         status.forwardStageReached = stage.reached;
         status.stageForwardStats = stageStats(stage.stageRows, equity0);
@@ -2428,7 +2451,7 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
         }));
         if (input.keepAll && candidate) status.exec = statsOf(stage.passed, equity0);
         if (!historicalSelection || candidate) forwardExecLedgers.push({
-          incoming: stage.incoming, passed: stage.passed, insufficient: stage.insufficient, belowPf: stage.belowPf,
+          incoming: stage.incoming, passed: stage.passed, insufficient: stage.insufficient, belowPf: stage.belowPf, end: stage.end,
         });
       }
       yield;
@@ -2730,6 +2753,7 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     for (const row of passedExec) scope.execPassed.push(row);
   }
   const exec: ExecReplay | undefined = evidenceRule ? {
+    end: summarizeEnd(endShort, forwardExecLedgers.map(row => row.end)),
     shortN: Math.min(...productionGrid(0).exec.short),
     shortWindows: [...productionGrid(0).exec.short],
     qualifiedLanes: laneBest.size,
@@ -2831,6 +2855,7 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
   };
   let report: SimReport | undefined;
   const coverage: NonNullable<SimReport["symbolCoverage"]> = [];
+  const endBySymbol: ExecReplay["end"][] = [];
   const lanes: SimLane[] = [];
   const excluded = new Set<string>();
   let processed = 0, passed = 0, candidates = 0, insufficient = 0, belowPf = 0, incomingLanes = 0;
@@ -2846,6 +2871,7 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
     insufficient += result.exec?.insufficient ?? 0;
     belowPf += result.exec?.belowPf ?? 0;
     incomingLanes += result.exec?.incomingLanes ?? 0;
+    endBySymbol.push(result.exec?.end);
     lanes.push(...result.lanes);
     coverage.push({ base, throughTs: result.toTs, lanes: result.processed, qualified: result.passed, candidates: scope.proposals.length - before,
       execInputs: result.exec?.incoming.trades ?? 0, execPassed: result.exec?.passed.trades ?? 0, allocated: 0 });
@@ -2873,6 +2899,7 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
     ...result, book, coordinated: bookTrades.length ? stats : null, candidates, passed, processed, excludedProfiles: [...excluded],
     baseline: statsOf(scope.baseline.sort(byExit), equity), symbolCoverage: coverage,
     exec: result.exec ? { ...result.exec, qualifiedLanes: passed, incomingLanes, insufficient, belowPf, overlap, allocation,
+      end: summarizeEnd(result.exec.end?.short ?? 0, endBySymbol),
       incoming: statsOf(scope.execIncoming.sort(byExit), equity), passed: statsOf(scope.execPassed.sort(byExit), equity) } : undefined,
     equity: equityCurve(bookTrades, scope.market.t, result.fwdFromTs, result.toTs + barMs, equity),
     hours: hourRows(bookTrades), entryHours, fills, stages: [], gate: null,

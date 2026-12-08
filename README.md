@@ -28,6 +28,9 @@ The coordinated replay uses 120 symbols, 56 days of contiguous prehistory after 
 | Main | 0 | 0 | 0, 1, 2, 3, 4, 5 |
 | Real | 0 | 0 | 0, 1, 2, 3, 4, 5 |
 | Exec | 0 | 20 | 0, 1, 2, 3, 4, 5 |
+| Exec End | — | 20 | — |
+
+Exec End uses 20 previous settled outcomes that qualified for the exact Exec path. The current trade does not vote on itself. This gate applies before replay allocation and signed entry.
 
 A nonzero stage window requires its full sample count. Long, Short and Last are disjoint, oldest to newest. Last is negative-only and zero bypasses its check. Main and Real can each enable an extra positive Long or Short window in Settings. Exec uses one positive Short window of 20 closes with independent Last branches. Settings can enable an extra Exec Long window. Auto PF applies to each window using its size. Each approved configuration creates an exact child identity and feeds only its own chronological admitted closes into the next stage. Account and replay exposure limits apply to allocation after evaluation.
 

@@ -50,6 +50,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
   include: (row: T) => boolean;
   visit: (lane: StageLane<T>) => void;
   confirm?: number;
+  inspectEnd?: (key: string, row: T, outcome: "passed" | "insufficient" | "below-pf") => void;
   candidate?: T;
   inspect?: (stage: Stage, window: StageWindow, rows: readonly T[], visits: number, thin: number, inRange: number) => void;
 }) {
@@ -84,6 +85,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       const pending: T[] = [];
       const rejected: T[] = [];
       const confirmations: number[] = [];
+      let confirmationCount = 0;
       let gains = 0;
       let losses = 0;
       let unknown = 0;
@@ -115,20 +117,24 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
             prefix.losses[shortEnd]! - prefix.losses[shortStart]! >= 1)));
         const core = longOk && shortOk && (!n || clearsNeutral(evidenceWindowPf(prefix, shortEnd, i, true), lastFloor));
         if (core) {
-          if (!confirm || (confirmations.length >= confirm && unknown === 0 && gains > 0 && gains >= confirmFloor * losses)) {
+          const endReady = !confirm || (confirmationCount >= confirm && unknown === 0 && gains > losses && gains >= confirmFloor * losses);
+          if (confirm && reported) options.inspectEnd?.(key, row, endReady ? "passed" : confirmationCount < confirm ? "insufficient" : "below-pf");
+          if (endReady) {
             rows.push(row);
             if (allow?.(i)) afterBase.push(row);
           }
-          else if (reported && confirmations.length < confirm) { insufficient[stage]++; thin++; pending.push(row); }
+          else if (reported && confirmationCount < confirm) { insufficient[stage]++; thin++; pending.push(row); }
           else if (reported) rejected.push(row);
           if (confirm) {
-            const older = confirmations.length >= confirm ? confirmations[confirmations.length - confirm]! : 0;
+            const slot = confirmationCount % confirm;
+            const older = confirmations[slot] ?? 0;
             unknown += Number(!Number.isFinite(row.net)) - Number(!Number.isFinite(older));
             const add = Number.isFinite(row.net) ? row.net : 0;
             const remove = Number.isFinite(older) ? older : 0;
             gains += Math.max(0, add) - Math.max(0, remove);
             losses += Math.max(0, -add) - Math.max(0, -remove);
-            confirmations.push(row.net);
+            confirmations[slot] = row.net;
+            confirmationCount++;
           }
         } else if (stage === "exec" && reported) rejected.push(row);
       }

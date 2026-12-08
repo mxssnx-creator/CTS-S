@@ -34,6 +34,9 @@ export interface EvidenceRule {
 
 export const BASE_SHORT_NS = [6, 9, 12] as const;
 export const EXEC_SHORT_N = 20;
+export const EXEC_END_SHORT_N = 20;
+export const DEFAULT_MIN_PF = 1.10;
+export const STAGE_AUTO_PF_MARGIN = 0.025;
 export const REPLAY_MAX_STOP_RATE = 0.03;
 export const DEFAULT_PREHISTORY_DAYS = 56;
 export const MAX_PREHISTORY_DAYS = 90;
@@ -44,7 +47,8 @@ export function replayHistoryBars(preHistoryDays: number, forwardDays: number, i
 }
 export const EVIDENCE_WINDOWS = { history: 16, last: 12 } as const;
 export const MAX_EVIDENCE_WINDOW = 60;
-export const REPLAY_EVIDENCE: EvidenceRule = { ...EVIDENCE_WINDOWS, minPf: 1.25, lastPf: 1.15 };
+export const REPLAY_EVIDENCE: EvidenceRule = { ...EVIDENCE_WINDOWS, minPf: 1.15, lastPf: DEFAULT_MIN_PF,
+  autoPf: true, autoMargin: STAGE_AUTO_PF_MARGIN };
 export const LIVE_EVIDENCE: EvidenceRule = { ...EVIDENCE_WINDOWS, minPf: 1.35, lastPf: 1.25 };
 
 export interface EvidencePrefix {

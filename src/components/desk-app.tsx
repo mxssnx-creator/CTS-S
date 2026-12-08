@@ -643,7 +643,7 @@ function showPf(n: number | null | undefined): string {
   return n.toFixed(2);
 }
 
-const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "crossProjectSignals", "replayMicro", "replayMinimal", "replayShort", "replayLowRange", "stageMainLong", "stageMainShort", "stageRealLong", "stageRealShort", "stageExecLong", "researchSignals", "researchPositions", "replayStopCap", "replayAutoHold", "replayHoldCapBars", "replayTightTpHoldBars", "replayTightTpAtr", "replayCostBuffer", "replayExecAligned", "replayDirectionalBlock", "replayExecConfirmN", "replayTightTpEqualVolume", "replayTightTpCostFloor", "replayQualificationSlip", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
+const SIM_KEYS = ["symbolCount", "rankMode", "forwardDays", "preHistoryDays", "longN", "shortN", "lastN", "evidenceHistory", "evidenceLast", "blockPauseBars", "crossProjectSignals", "replayMicro", "replayMinimal", "replayShort", "replayLowRange", "stageMainLong", "stageMainShort", "stageRealLong", "stageRealShort", "stageExecLong", "researchSignals", "researchPositions", "replayStopCap", "replayAutoHold", "replayHoldCapBars", "replayTightTpHoldBars", "replayTightTpAtr", "replayCostBuffer", "replayExecAligned", "replayDirectionalBlock", "replayTightTpEqualVolume", "replayTightTpCostFloor", "replayQualificationSlip", "autoPf", "posNeed", "minPf", "pfOrderRatio", "axisVolume"] as const;
 
 function SimPanel({
   sim,
@@ -710,6 +710,11 @@ function SimPanel({
               Exec short {sim.exec.shortWindows.join("/")} · {sim.exec.incoming.trades} opportunities at PF {showPf(sim.exec.incoming.pf)}
               {" → "}{sim.exec.passed.trades} passed at PF {showPf(sim.exec.passed.pf)}
               {" · "}{sim.exec.insufficient} lacked samples · {sim.exec.belowPf} failed PF · {sim.exec.overlap} unallocated proposals
+            </p>
+          )}
+          {sim.exec?.end && (
+            <p className="text-xs text-muted">
+              Exec End Short {sim.exec.end.short} · {sim.exec.end.candidates} candidates · {sim.exec.end.insufficient} lacked closes · {sim.exec.end.belowPf} failed PF
             </p>
           )}
           {sim.exec?.allocation && (
