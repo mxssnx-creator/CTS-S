@@ -254,7 +254,7 @@ test("Stage windows spawn exact children and Axis cannot change their admissions
   const { stageGrid, stageProgress, NEGATIVE_LAST_NS } = await import("./stage-tree.ts");
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const last = { base: 0, main: 0, real: 0, exec: 0 };
-  const parent = Array.from({ length: 60 }, (_, i) => ({ index: i, net: i % 2 ? -1 : 2 }));
+  const parent = Array.from({ length: 80 }, (_, i) => ({ index: i, net: i % 2 ? -1 : 2 }));
   const grid = stageGrid([6], [16], last);
   grid.main.short = [0, 4];
   grid.main.last = NEGATIVE_LAST_NS;
@@ -273,8 +273,8 @@ test("Stage windows spawn exact children and Axis cannot change their admissions
   const fixed = stageGrid([6], [16], last);
   const qualifies = (n: number) => liveStageEvidence(parent.slice(0, n).map(row => row.net), "BTC:long:cfg-A",
     rule, 1.15, fixed).some(stage => stage.stage === "exec" && stage.eligible);
-  assert.equal(qualifies(41), false);
-  assert.equal(qualifies(42), true);
+  assert.equal(qualifies(61), false);
+  assert.equal(qualifies(62), true);
 });
 
 test("Block Counts have scoped keys and only their own mature history can replace the matching parent", async () => {

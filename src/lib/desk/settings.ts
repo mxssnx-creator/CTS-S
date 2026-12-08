@@ -1,4 +1,4 @@
-import { DEFAULT_PREHISTORY_DAYS, EVIDENCE_WINDOWS, EXEC_SHORT_N, MAX_EVIDENCE_WINDOW, MAX_PREHISTORY_DAYS, REPLAY_MAX_STOP_RATE } from "./evidence";
+import { DEFAULT_MIN_PF, EXEC_END_SHORT_N, DEFAULT_PREHISTORY_DAYS, EVIDENCE_WINDOWS, EXEC_SHORT_N, MAX_EVIDENCE_WINDOW, MAX_PREHISTORY_DAYS, REPLAY_MAX_STOP_RATE } from "./evidence";
 import type { Settings, VenueId } from "./types";
 import { positionCostRate, snapStep } from "./coords";
 import { RANK_LABELS } from "./universe";
@@ -32,7 +32,7 @@ export const DEFAULT_SETTINGS: Settings = {
   bybitTaker: 0.00055,
   bybitMaker: 0.0002,
   slipOfFees: 0.2,
-  minPf: 1.15,
+  minPf: DEFAULT_MIN_PF,
   pfOrderRatio: 4,
   volumeRatio: 0.12,
   axisVolume: 0.42,
@@ -64,11 +64,11 @@ export const DEFAULT_SETTINGS: Settings = {
   replayCostBuffer: 0,
   replayExecAligned: 0,
   replayDirectionalBlock: 0,
-  replayExecConfirmN: 0,
+  replayExecConfirmN: EXEC_END_SHORT_N,
   replayTightTpEqualVolume: 1,
   replayTightTpCostFloor: 0,
   replayQualificationSlip: 0,
-  autoPf: 0,
+  autoPf: 1,
   axisCont: 5,
   axisPause: 3,
   trailMode: 3,
@@ -91,7 +91,7 @@ const replayPresetBase = {
   replayTightTpAtr: 2.2,
   replayCostBuffer: 0,
   replayDirectionalBlock: 0,
-  replayExecConfirmN: 0,
+  replayExecConfirmN: EXEC_END_SHORT_N,
   replayTightTpEqualVolume: 1,
   replayTightTpCostFloor: 0,
 } as const;
@@ -175,7 +175,7 @@ export function clampSettings(next: Settings): Settings {
   s.replayCostBuffer = clamp(s.replayCostBuffer, 0, .5);
   s.replayExecAligned = Math.round(clamp(s.replayExecAligned, 0, 2));
   s.replayDirectionalBlock = Math.round(clamp(s.replayDirectionalBlock, 0, 1));
-  s.replayExecConfirmN = Math.round(clamp(s.replayExecConfirmN, 0, 24));
+  s.replayExecConfirmN = EXEC_END_SHORT_N;
   s.replayTightTpEqualVolume = Math.round(clamp(s.replayTightTpEqualVolume, 0, 1));
   s.replayTightTpCostFloor = Math.round(clamp(s.replayTightTpCostFloor, 0, 1));
   s.replayQualificationSlip = clamp(s.replayQualificationSlip, 0, 1);
@@ -275,7 +275,6 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("replayCostBuffer", "Extra validation slippage of fees", 0, .5, .05, 2, "Costs"),
   slider("replayExecAligned", "Exec ranking 0 native, 1 prefer, 2 require", 0, 2, 1, 0, "Windows"),
   slider("replayDirectionalBlock", "Independent Block history by direction", 0, 1, 1, 0, "Windows"),
-  slider("replayExecConfirmN", "Exec follow-up closes (0 off)", 0, 24, 1, 0, "Windows"),
   slider("replayTightTpEqualVolume", "Raise tight-target weight to common ratio", 0, 1, 1, 0, "Windows"),
   slider("replayTightTpCostFloor", "Raise tight-target distances to fee floor", 0, 1, 1, 0, "Windows"),
   slider("replayQualificationSlip", "Minimum qualification slippage of fees", 0, 1, .05, 2, "Costs"),

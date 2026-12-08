@@ -1,5 +1,5 @@
 import { clearsNeutral, effectiveMinPf, profitFactorOf } from "./coords.ts";
-import { LIVE_EVIDENCE, evidencePrefix, evidenceWindowPf, type EvidenceRule } from "./evidence.ts";
+import { EXEC_END_SHORT_N, STAGE_AUTO_PF_MARGIN, LIVE_EVIDENCE, evidencePrefix, evidenceWindowPf, type EvidenceRule } from "./evidence.ts";
 import { stageGrid, stageProgress, type Stage } from "./stage-tree.ts";
 
 export const AXIS_PREVIOUS = [0, 4, 6, 8, 10, 12] as const;
@@ -68,13 +68,13 @@ export function evaluateBlockCounts(
 }
 
 export function liveStageEvidence(nets: number[], laneKey: string,
-  windows: Pick<EvidenceRule, "history" | "last" | "autoPf">, minPf: number, grid = stageGrid()) {
-  const rule = { ...windows, minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
+  windows: Pick<EvidenceRule, "history" | "last" | "autoPf">, minPf: number, grid = stageGrid(), confirm = EXEC_END_SHORT_N) {
+  const rule = { ...windows, autoMargin: STAGE_AUTO_PF_MARGIN, minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
     lastPf: Math.max(LIVE_EVIDENCE.lastPf, minPf) };
   const current = { net: 0 };
   const source = nets.map(net => ({ net })).concat(current);
   const ready: { key: string; stage: Stage; available: number; required: number; eligible: boolean }[] = [];
-  stageProgress(source, laneKey, rule, grid, { candidate: current, include: row => row === current, visit: lane => {
+  stageProgress(source, laneKey, rule, grid, { confirm, candidate: current, include: row => row === current, visit: lane => {
     const eligible = lane.rows.at(-1) === current;
     if (lane.input.at(-1) !== current) return;
     ready.push({ key: lane.key, stage: lane.stage, available: lane.input.length - 1,
