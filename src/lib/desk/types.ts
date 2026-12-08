@@ -275,7 +275,7 @@ export interface BlockCountStats {
 export interface SimLane {
   id: string;
   type: string;
-  range?: "Micro" | "Minimal" | "Short";
+  range?: "Micro" | "Minimal" | "Short" | "LowRange";
   preTrades: number;
   prePf: number;
   preNet: number;
