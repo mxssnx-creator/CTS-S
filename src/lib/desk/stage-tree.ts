@@ -46,7 +46,7 @@ export function checkStageGrid(grid: StageGrid) {
 }
 
 export function stageProgress<T extends { net: number }>(source: readonly T[], root: string, rule: EvidenceRule, grid: StageGrid, options: {
-  allowBase?: (index: number) => boolean;
+  allowAfterBase?: (index: number) => boolean;
   include: (row: T) => boolean;
   visit: (lane: StageLane<T>) => void;
   confirm?: number;
@@ -64,7 +64,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
     const prefix = sharedPrefix ?? evidencePrefix(parent.map(row => row.net));
     const { long, short, last } = grid[stage];
     const confirm = stage === "exec" ? options.confirm ?? 0 : 0;
-    const allow = depth === 0 ? options.allowBase : undefined;
+    const allow = stage === "base" ? options.allowAfterBase : undefined;
     for (const l of long) for (const s of short) for (const n of last) {
       const required = l + s + n;
       evaluated[stage]++;
@@ -80,6 +80,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       let thin = 0;
       let inRange = 0;
       const rows: T[] = [];
+      const afterBase = allow ? [] as T[] : rows;
       const pending: T[] = [];
       const rejected: T[] = [];
       const confirmations: number[] = [];
@@ -92,7 +93,6 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       const confirmFloor = effectiveMinPf(rule.lastPf, confirm, rule.autoPf ?? false, rule.autoMargin);
       for (let i = 0; i < parent.length; i++) {
         const row = parent[i]!;
-        if (allow && !allow(i)) continue;
         const reported = options.include(row);
         if (reported) inRange++;
         if (i < required) {
@@ -115,7 +115,10 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
             prefix.losses[shortEnd]! - prefix.losses[shortStart]! >= 1)));
         const core = longOk && shortOk && (!n || clearsNeutral(evidenceWindowPf(prefix, shortEnd, i, true), lastFloor));
         if (core) {
-          if (!confirm || (confirmations.length >= confirm && unknown === 0 && gains > 0 && gains >= confirmFloor * losses)) rows.push(row);
+          if (!confirm || (confirmations.length >= confirm && unknown === 0 && gains > 0 && gains >= confirmFloor * losses)) {
+            rows.push(row);
+            if (allow?.(i)) afterBase.push(row);
+          }
           else if (reported && confirmations.length < confirm) { insufficient[stage]++; thin++; pending.push(row); }
           else if (reported) rejected.push(row);
           if (confirm) {
@@ -133,8 +136,8 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       options.inspect?.(stage, window, rows, Number(rows.length > 0), thin, inRange);
       if (rows.length || stage === "exec") options.visit({ key, parentKey, stage, window,
         rows, input: parent, pending, rejected });
-      if (rows.length && stage !== "exec" && (!options.candidate || rows.at(-1) === options.candidate)) {
-        visit(rows, key, depth + 1);
+      if (afterBase.length && stage !== "exec" && (!options.candidate || afterBase.at(-1) === options.candidate)) {
+        visit(afterBase, key, depth + 1);
       }
     }
   }

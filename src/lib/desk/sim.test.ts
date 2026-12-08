@@ -408,3 +408,19 @@ test("symbol replays finish every market and allocate exposure only after indepe
   assert.throws(() => runSim({ bases: ["BTC","BTC"], series: series.slice(0,2), intervalMin: 30,
     entryPolicy: "evidence" }), /unique symbols/);
 });
+
+test("post-Base admission filters Main without changing Base evidence", async () => {
+  const { stageGrid, stageProgress } = await import("./stage-tree.ts");
+  const rows = [1, 2, 3].map(net => ({ net }));
+  const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
+  const grid = stageGrid([0], [0], { base: 0, main: 0, real: 0, exec: 0 });
+  const result = new Map<string, number[]>();
+  stageProgress(rows, "exact", rule, grid, {
+    include: () => true,
+    allowAfterBase: index => index === 1,
+    visit: lane => result.set(lane.stage, lane.rows.map(row => row.net)),
+  });
+  assert.deepEqual(result.get("base"), [1, 2, 3]);
+  assert.deepEqual(result.get("main"), [2]);
+  assert.deepEqual(result.get("real"), [2]);
+});
