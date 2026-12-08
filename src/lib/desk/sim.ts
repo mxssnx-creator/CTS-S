@@ -1163,7 +1163,7 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
     const counts = blockHistory ? precomputePosCounts(stream.map(row => row.net)) : lane.posCounts;
     if (!stream.length) continue;
     const progress = stageProgress(stream, JSON.stringify([relation, stream[0]!.side]), rule, grid, {
-      allowBase: quorum > 0 ? i => (counts[i] ?? 0) >= quorum : undefined, include: inRange, confirm: confirmN,
+      allowAfterBase: quorum > 0 ? i => (counts[i] ?? 0) >= quorum : undefined, include: inRange, confirm: confirmN,
       inspect: auditWindows ? (stage, window, rows, reachedCount, thin, inputCount) => {
         const key = `${stage}:${window.long}:${window.short}:${window.last}`;
         let audit = windows.get(key);
