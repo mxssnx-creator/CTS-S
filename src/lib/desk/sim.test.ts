@@ -76,7 +76,11 @@ test("stop is filled when a bar hits both sides", () => {
 });
 
 test("ranked execution allocation prefers pooled validation PF before live-window PF", () => {
-  const proposal = (lane: string, priority: number, pooledValidationPf: number) => ({
+  const proposal = (
+    lane: string,
+    priority: number,
+    pooledValidationPf: number,
+  ) => ({
     base: 0,
     entryBar: 10,
     lane,
@@ -95,7 +99,233 @@ test("ranked execution allocation prefers pooled validation PF before live-windo
   });
   const trades = [proposal("weak", 3, 1.05), proposal("strong", 1, 1.8)];
   allocateReplay(trades, 1, 100, 1, true);
-  assert.deepEqual(trades.map((trade) => trade.lane), ["strong"]);
+  assert.deepEqual(
+    trades.map((trade) => trade.lane),
+    ["strong"],
+  );
+});
+
+test("forward allocation blocks a losing continuation lane and still selects its peer", () => {
+  const proposal = (lane: string, pooledValidationPf: number) => ({
+    base: 0,
+    entryBar: 30,
+    lane,
+    config: lane,
+    notional: 100,
+    exitBar: 32,
+    side: "long" as const,
+    net: 5,
+    hour: 0,
+    reason: "tp",
+    stopRate: 0.01,
+    targetRate: 0.02,
+    pooledValidationPf,
+    pooledValidationSamples: 24,
+  });
+  const seeds = new Map<string, { exitBar: number; net: number }[]>([
+    [
+      "weak\u0000long",
+      Array.from({ length: 12 }, (_, i) => ({
+        exitBar: i + 1,
+        net: i === 11 ? -10 : 1,
+      })),
+    ],
+    [
+      "strong\u0000long",
+      Array.from({ length: 12 }, (_, i) => ({ exitBar: i + 1, net: 2 })),
+    ],
+  ]);
+  const trades = [proposal("weak", 3), proposal("strong", 1.4)];
+  const result = allocateReplay(trades, 1, 100, 1, true, {
+    minPf: 1.35,
+    recentMinPf: 1.25,
+    seeds,
+  });
+  assert.deepEqual(
+    trades.map((trade) => trade.lane),
+    ["strong"],
+  );
+  assert.equal(result.continuation?.candidates, 2);
+  assert.equal(result.continuation?.blocked, 1);
+});
+
+test("continuation allocation ranks pooled PF before shadow and realized PF", () => {
+  const proposal = (
+    lane: string,
+    base: number,
+    pooledValidationPf: number,
+    entryBar = 30,
+    exitBar = 32,
+  ) => ({
+    base,
+    entryBar,
+    lane,
+    config: lane,
+    notional: 100,
+    exitBar,
+    side: "long" as const,
+    net: 5,
+    hour: 0,
+    reason: "tp",
+    stopRate: 0.01,
+    targetRate: 0.02,
+    pooledValidationPf,
+    pooledValidationSamples: 24,
+  });
+  const seeds = new Map<string, { exitBar: number; net: number }[]>([
+    [
+      "higher-pool\u0000long",
+      Array.from({ length: 12 }, (_, i) => ({
+        exitBar: i - 12,
+        net: i === 11 ? -7.5 : 1,
+      })),
+    ],
+    [
+      "higher-shadow\u0000long",
+      Array.from({ length: 12 }, (_, i) => ({ exitBar: i - 12, net: 3 })),
+    ],
+  ]);
+  const realizedWinner = Array.from({ length: 12 }, (_, i) =>
+    proposal("higher-shadow", 0, 1.4, 10 + i * 3, 11 + i * 3),
+  );
+  const trades = [
+    ...realizedWinner,
+    proposal("higher-shadow", 1, 1.4, 100, 102),
+    proposal("higher-pool", 0, 1.8, 100, 102),
+  ];
+  allocateReplay(trades, 2, 100, 1, true, {
+    minPf: 1.35,
+    recentMinPf: 1.25,
+    seeds,
+  });
+  assert.equal(trades.at(-1)?.lane, "higher-pool");
+  assert.equal(trades.length, realizedWinner.length + 1);
+});
+
+test("continuation stays flat until twelve exact Exec shadow closes qualify", () => {
+  const proposal = (index: number) => ({
+    base: 0,
+    entryBar: 10 + index * 3,
+    lane: "exact-exec",
+    config: "exact-exec",
+    notional: 100,
+    exitBar: 11 + index * 3,
+    side: "long" as const,
+    net: 2,
+    hour: 0,
+    reason: "tp",
+    stopRate: 0.01,
+    targetRate: 0.02,
+    pooledValidationPf: 1.8,
+    pooledValidationSamples: 24,
+  });
+  const trades = Array.from({ length: 13 }, (_, index) => proposal(index));
+  const result = allocateReplay(trades, 1, 100, 1, true, {
+    minPf: 1.35,
+    recentMinPf: 1.25,
+  });
+  assert.deepEqual(trades.map((trade) => trade.entryBar), [46]);
+  assert.equal(result.continuation?.unseasoned, 12);
+  assert.equal(result.continuation?.blocked, 12);
+  assert.equal(result.continuation?.mature, 1);
+});
+
+test("continuation seeds use closed core outcomes from that exact Exec child", async () => {
+  const { closedExecContinuationSeed } = await import("./sim.ts");
+  const rows = Array.from({ length: 15 }, (_, i) => ({
+    entryBar: i * 2,
+    exitBar: i * 2 + 1,
+    base: 0,
+    side: "short" as const,
+    net: i === 9 ? -2 : 1,
+    hour: i,
+    reason: "tp",
+    stopRate: 0.01,
+    targetRate: 0.02,
+  }));
+  rows.push({ ...rows[0]!, entryBar: 40, exitBar: 41, net: Number.NaN });
+  const seed = closedExecContinuationSeed(rows, 30, 12);
+  assert.equal(seed.length, 12);
+  assert.equal(seed[0]!.exitBar, 7);
+  assert.ok(seed.every((row) => row.exitBar < 30 && Number.isFinite(row.net)));
+});
+
+test("closed PF evidence retains losses and gates mature live continuation", async () => {
+  const {
+    appendClosedOutcome,
+    evaluateRealizedContinuation,
+    pooledContinuationGate,
+    rankPooledExecutionCandidates,
+  } = await import("./progression.ts");
+  const first = { ts: 1, net: 8, source: "paper" as const };
+  const withLoss = appendClosedOutcome([first], {
+    ts: 2,
+    net: -3,
+    source: "paper" as const,
+  });
+  assert.deepEqual(
+    withLoss?.map((row) => row.net),
+    [8, -3],
+  );
+
+  const liveOutcomes = (nets: number[]) =>
+    nets.map((net, i) => ({ ts: i + 1, net, source: "live" as const }));
+  const elevenCloses = evaluateRealizedContinuation(
+    liveOutcomes(Array(11).fill(2)),
+    1.1,
+  );
+  assert.equal(elevenCloses.state, "unseasoned");
+  assert.equal(elevenCloses.passed, true);
+  assert.equal(pooledContinuationGate(2, 11, 1.1).passed, false);
+  assert.equal(pooledContinuationGate(1.2, 12, 1.1).passed, false);
+  assert.equal(pooledContinuationGate(1.8, 24, 1.1).passed, true);
+
+  const losingHistory = evaluateRealizedContinuation(
+    liveOutcomes([...Array(11).fill(1), -10]),
+    1.1,
+  );
+  assert.equal(losingHistory.state, "blocked");
+  assert.equal(losingHistory.passed, false);
+  assert.ok((losingHistory.pf ?? Infinity) < losingHistory.minPf);
+
+  const winningHistory = evaluateRealizedContinuation(
+    liveOutcomes([...Array(11).fill(2), -1]),
+    1.1,
+  );
+  assert.equal(winningHistory.state, "qualified");
+  assert.equal(winningHistory.passed, true);
+
+  const blockedLive = liveOutcomes([...Array(11).fill(1), -10]);
+  const stalePaper = Array.from({ length: 12 }, (_, i) => ({
+    ts: i + 1,
+    net: 3,
+    source: "paper" as const,
+  }));
+  assert.equal(
+    evaluateRealizedContinuation([...stalePaper, ...blockedLive], 1.1).state,
+    "blocked",
+  );
+  const freshPaper = Array.from({ length: 12 }, (_, i) => ({
+    ts: 20 + i,
+    net: 3,
+    source: "paper" as const,
+  }));
+  assert.equal(
+    evaluateRealizedContinuation([...blockedLive, ...freshPaper], 1.1).state,
+    "paper-requalified",
+  );
+
+  const ranked = rankPooledExecutionCandidates([
+    { key: "paper-only", pooledPf: 4, pooledSamples: 100 },
+    {
+      key: "live-confirmed",
+      pooledPf: 1.4,
+      pooledSamples: 20,
+      realizedPf: 1.8,
+      realizedSamples: 12,
+    },
+  ]);
+  assert.equal(ranked[0]!.key, "paper-only");
 });
 
 test("last 1 to 4 windows are independent", () => {
@@ -444,6 +674,26 @@ test("chronological Exec validation keeps Block evidence independent and ignores
     full.incoming.length,
     full.passed.length + full.insufficient + full.belowPf,
   );
+  const execChild = full.projections.find((stage) => stage.allExec.length > 0);
+  assert.ok(execChild);
+  assert.ok(execChild.allExec.every((trade) => trade.side === execChild.side));
+  const seedTrades = trades.map((trade, index) => ({
+    ...trade,
+    side: "long" as const,
+    net: index % 4 < 2 ? -1 : 3,
+  }));
+  const seeded = replayExecStage(
+    { trades: seedTrades, posCounts: [] },
+    rule,
+    0,
+    100,
+    true,
+    4,
+  );
+  const coreChild = seeded.projections.find((stage) => stage.allCore.length > 12);
+  assert.ok(coreChild);
+  assert.ok(coreChild.allCore.every((trade) => trade.exitBar < 100));
+  assert.ok(coreChild.allCore.every((trade) => trade.side === coreChild.side));
   for (const stage of ["base", "main", "real", "exec"] as const) {
     for (let last = 0; last <= 5; last++) {
       const result = replayExecStage(
@@ -516,12 +766,20 @@ test("Stage windows spawn exact children and Axis cannot change their admissions
   assert.deepEqual(eligible[1].rows, before);
   const fixed = stageGrid([6], [16], last);
   const liveEvidence = (n: number) =>
-    liveStageEvidence(parent.slice(0, n).map((row) => row.net), "BTC:long:cfg-A", rule, 1.15, fixed);
+    liveStageEvidence(
+      parent.slice(0, n).map((row) => row.net),
+      "BTC:long:cfg-A",
+      rule,
+      1.15,
+      fixed,
+    );
   const qualifies = (n: number) =>
     liveEvidence(n).some((stage) => stage.stage === "exec" && stage.eligible);
   assert.equal(qualifies(61), false);
   assert.equal(qualifies(62), true);
-  const execEvidence = liveEvidence(parent.length).find((stage) => stage.stage === "exec" && stage.eligible)!;
+  const execEvidence = liveEvidence(parent.length).find(
+    (stage) => stage.stage === "exec" && stage.eligible,
+  )!;
   assert.ok(execEvidence.pooledSamples > 0);
   assert.ok((execEvidence.pooledPf ?? 0) > 1.15);
   const { rankPooledExecutionCandidates } = await import("./progression.ts");
@@ -530,15 +788,31 @@ test("Stage windows spawn exact children and Axis cannot change their admissions
     { key: "higher-pf", pooledPf: 1.8, pooledSamples: 20, probability: 0.6 },
   ];
   assert.equal(rankPooledExecutionCandidates(choices, 0)[0]!.key, "higher-pf");
-  assert.equal(rankPooledExecutionCandidates([
-    { key: "weak-recent", pooledPf: null, pooledSamples: 0, recentPriority: 1.1 },
-    { key: "strong-recent", pooledPf: null, pooledSamples: 0, recentPriority: 1.8 },
-  ])[0]!.key, "strong-recent");
-  assert.deepEqual(
+  assert.equal(
     rankPooledExecutionCandidates([
-      { key: "first", pooledPf: 1.5, pooledSamples: 20 },
-      { key: "second", pooledPf: 1.5, pooledSamples: 20 },
-    ], 1).map((row) => row.key),
+      {
+        key: "weak-recent",
+        pooledPf: null,
+        pooledSamples: 0,
+        recentPriority: 1.1,
+      },
+      {
+        key: "strong-recent",
+        pooledPf: null,
+        pooledSamples: 0,
+        recentPriority: 1.8,
+      },
+    ])[0]!.key,
+    "strong-recent",
+  );
+  assert.deepEqual(
+    rankPooledExecutionCandidates(
+      [
+        { key: "first", pooledPf: 1.5, pooledSamples: 20 },
+        { key: "second", pooledPf: 1.5, pooledSamples: 20 },
+      ],
+      1,
+    ).map((row) => row.key),
     ["second", "first"],
   );
 });
@@ -631,7 +905,11 @@ test("Exec ranking uses only prior closed positive-PF windows", async () => {
   const favorable = priorityAt(1);
   const adverse = priorityAt(-100);
   assert.equal(favorable, 4);
-  assert.equal(adverse, favorable, "the candidate's own close cannot rank its entry");
+  assert.equal(
+    adverse,
+    favorable,
+    "the candidate's own close cannot rank its entry",
+  );
 });
 
 test("stage lineage retains unknown positions and resumes once the exact decision window clears", async () => {

@@ -57,6 +57,7 @@ import {
   DYN_RATIOS,
   TYPE_VOLUME,
   pfBetween,
+  profitFactorOf,
   pfOrderScore,
   positionCostRate,
   sequentialStages,
@@ -368,6 +369,32 @@ interface DeskTrade {
   exitTs?: number;
   stopRate: number;
   targetRate: number;
+}
+
+interface ReplayContinuationOptions {
+  minPf: number;
+  recentMinPf?: number;
+  autoPf?: boolean;
+  autoMargin?: number;
+  minSamples?: number;
+  maxSamples?: number;
+  seeds?: ReadonlyMap<string, readonly { exitBar: number; net: number }[]>;
+  floors?: ReadonlyMap<string, { minPf: number; recentMinPf: number }>;
+}
+
+function replayContinuationKey(lane: string, side: Side) {
+  return `${lane}\u0000${side}`;
+}
+
+interface ReplayAllocationResult {
+  allocation: {
+    duplicate: number;
+    occupied: number;
+    concurrent: number;
+    notional: number;
+  };
+  overlap: number;
+  continuation?: NonNullable<ExecReplay["continuation"]>;
 }
 
 const LOOKBACKS = [8, 16, 32];
@@ -1705,8 +1732,23 @@ interface ExecProjection {
   side: Side;
   real: ClosedTrade[];
   exec: ClosedTrade[];
+  allCore: readonly ClosedTrade[];
   allExec: readonly ClosedTrade[];
   execThin: number;
+}
+
+/** Seed continuation with closed core outcomes from this exact Exec child. */
+export function closedExecContinuationSeed(
+  rows: readonly ClosedTrade[],
+  cutoff: number,
+  maxSamples = 60,
+) {
+  return rows
+    .filter(
+      (row) => row.exitBar < cutoff && Number.isFinite(row.net),
+    )
+    .slice(-maxSamples)
+    .map(({ exitBar, net }) => ({ exitBar, net }));
 }
 
 export function replayExecStage(
@@ -1832,6 +1874,9 @@ export function replayExecStage(
             side: stream[0]!.side,
             real: inputs,
             exec,
+            allCore: child.coreRows
+              .filter((row) => row.exitBar < from && Number.isFinite(row.net))
+              .slice(-60),
             allExec: child.rows,
             execThin: child.pending.length,
           });
@@ -1842,9 +1887,15 @@ export function replayExecStage(
             const prior = owners.get(row);
             const score = child.priorities.get(row) ?? 0;
             const priorScore = ownerPriorities.get(row) ?? -Infinity;
-            if (ranking
-              ? !prior || (ranking.get(child.key) ?? Infinity) < (ranking.get(prior) ?? Infinity)
-              : !prior || score > priorScore || (score === priorScore && child.key < prior)) {
+            if (
+              ranking
+                ? !prior ||
+                  (ranking.get(child.key) ?? Infinity) <
+                    (ranking.get(prior) ?? Infinity)
+                : !prior ||
+                  score > priorScore ||
+                  (score === priorScore && child.key < prior)
+            ) {
               owners.set(row, child.key);
               ownerPriorities.set(row, score);
             }
@@ -2908,6 +2959,8 @@ interface SymbolPass {
   baseline: ClosedTrade[];
   execIncoming: ClosedTrade[];
   execPassed: ClosedTrade[];
+  continuationSeeds: Map<string, { exitBar: number; net: number }[]>;
+  continuationFloors: Map<string, { minPf: number; recentMinPf: number }>;
 }
 
 export function allocateReplay(
@@ -2916,62 +2969,239 @@ export function allocateReplay(
   notional: number,
   cap: number,
   ranked = false,
-) {
+  continuation?: ReplayContinuationOptions,
+): ReplayAllocationResult {
   const priorityOrder = (a?: number, b?: number) => {
-    const left = a === undefined || Number.isNaN(a) ? Number.NEGATIVE_INFINITY : a;
-    const right = b === undefined || Number.isNaN(b) ? Number.NEGATIVE_INFINITY : b;
+    const left =
+      a === undefined || Number.isNaN(a) ? Number.NEGATIVE_INFINITY : a;
+    const right =
+      b === undefined || Number.isNaN(b) ? Number.NEGATIVE_INFINITY : b;
     return left === right ? 0 : left > right ? -1 : 1;
   };
   const turn = (trade: DeskTrade) =>
     (trade.base + markets - (trade.entryBar % markets)) % markets;
-  trades.sort(
+  const candidates = [...trades].sort(
     (a, b) =>
       a.entryBar - b.entryBar ||
-      (ranked
-        ? priorityOrder(a.pooledValidationPf, b.pooledValidationPf) ||
-          priorityOrder(a.pooledValidationSamples, b.pooledValidationSamples) ||
-          priorityOrder(a.axisPriority, b.axisPriority) ||
-          turn(a) - turn(b) ||
-          a.lane.localeCompare(b.lane)
-        : turn(a) - turn(b) || a.lane.localeCompare(b.lane)),
+      turn(a) - turn(b) ||
+      a.lane.localeCompare(b.lane),
   );
+  const observations = [...candidates].sort(
+    (a, b) =>
+      a.exitBar - b.exitBar ||
+      a.entryBar - b.entryBar ||
+      a.lane.localeCompare(b.lane),
+  );
+  const historyLimit = continuation?.maxSamples ?? 60;
+  const minimumSamples = continuation?.minSamples ?? 12;
+  const observed = new Map<string, { exitBar: number; net: number }[]>();
+  for (const [key, rows] of continuation?.seeds ?? []) {
+    observed.set(
+      key,
+      rows.filter((row) => Number.isFinite(row.net)).slice(-historyLimit),
+    );
+  }
+  const allocated = new Map<string, { exitBar: number; net: number }[]>();
+  const continuationStats = continuation
+    ? {
+        minSamples: minimumSamples,
+        maxSamples: historyLimit,
+        candidates: 0,
+        mature: 0,
+        unseasoned: 0,
+        blocked: 0,
+        requalified: 0,
+        actualRanked: 0,
+      }
+    : undefined;
+  const pfCheck = (
+    rows: readonly { net: number }[],
+    floor: number,
+    recentFloor0 = continuation?.recentMinPf ?? floor,
+  ) => {
+    if (rows.length < minimumSamples)
+      return {
+        mature: false,
+        passed: false,
+        pf: null as number | null,
+        recentPf: null as number | null,
+      };
+    const sample = rows.slice(-historyLimit);
+    const recent = sample.slice(-minimumSamples);
+    const pf = profitFactorOf(sample.map((row) => row.net));
+    const recentPf = profitFactorOf(recent.map((row) => row.net));
+    const fullFloor = effectiveMinPf(
+      floor,
+      sample.length,
+      continuation?.autoPf ?? false,
+      continuation?.autoMargin,
+    );
+    const recentFloor = effectiveMinPf(
+      recentFloor0,
+      minimumSamples,
+      continuation?.autoPf ?? false,
+      continuation?.autoMargin,
+    );
+    return {
+      mature: true,
+      passed:
+        clearsNeutral(pf, fullFloor) && clearsNeutral(recentPf, recentFloor),
+      pf,
+      recentPf,
+    };
+  };
+  const pathKey = (trade: DeskTrade) =>
+    replayContinuationKey(trade.lane, trade.side);
+  const historyPf = (rows: readonly { net: number }[]) =>
+    rows.length
+      ? profitFactorOf(rows.slice(-historyLimit).map((row) => row.net))
+      : null;
+  const dynamicRank = (trade: DeskTrade) => {
+    if (!continuation)
+      return {
+        tier: 0,
+        pf: trade.pooledValidationPf ?? Number.NEGATIVE_INFINITY,
+        samples: trade.pooledValidationSamples ?? 0,
+      };
+    const key = pathKey(trade);
+    const actual = allocated.get(key) ?? [];
+    if (actual.length >= minimumSamples) {
+      return {
+        tier: 3,
+        pf: historyPf(actual) ?? Number.NEGATIVE_INFINITY,
+        samples: actual.length,
+      };
+    }
+    const shadow = observed.get(key) ?? [];
+    if (shadow.length >= minimumSamples) {
+      return {
+        tier: 2,
+        pf: historyPf(shadow) ?? Number.NEGATIVE_INFINITY,
+        samples: shadow.length,
+      };
+    }
+    return {
+      tier: 1,
+      pf: trade.pooledValidationPf ?? Number.NEGATIVE_INFINITY,
+      samples: trade.pooledValidationSamples ?? 0,
+    };
+  };
   const open = new Map<number, DeskTrade>();
   const seen = new Map<number, Set<string>>();
   const allocation = { duplicate: 0, occupied: 0, concurrent: 0, notional: 0 };
-  let write = 0;
-  let entryBar = -1;
-  let reserved = 0;
-  for (const trade of trades) {
-    if (trade.entryBar !== entryBar) {
-      entryBar = trade.entryBar;
-      seen.clear();
-      reserved = 0;
-      for (const [market, position] of open) {
-        if (position.exitBar < entryBar) open.delete(market);
-        else reserved += position.notional;
+  const selected: DeskTrade[] = [];
+  let observedCursor = 0;
+  for (let from = 0; from < candidates.length;) {
+    const entryBar = candidates[from]!.entryBar;
+    let to = from + 1;
+    while (to < candidates.length && candidates[to]!.entryBar === entryBar)
+      to++;
+    const group = candidates.slice(from, to);
+    seen.clear();
+    for (const [market, position] of open) {
+      if (position.exitBar < entryBar) {
+        const key = pathKey(position);
+        const rows = allocated.get(key) ?? [];
+        rows.push({ exitBar: position.exitBar, net: position.net });
+        allocated.set(key, rows.slice(-historyLimit));
+        open.delete(market);
       }
     }
-    if (trade.config) {
-      let market = seen.get(trade.base);
-      if (!market) seen.set(trade.base, (market = new Set()));
-      const key = `${trade.config}:${trade.side}:${trade.notional}`;
-      if (market.has(key)) {
-        allocation.duplicate++;
-        continue;
+    while (
+      observedCursor < observations.length &&
+      observations[observedCursor]!.exitBar < entryBar
+    ) {
+      const row = observations[observedCursor++]!;
+      const key = pathKey(row);
+      const rows = observed.get(key) ?? [];
+      rows.push({ exitBar: row.exitBar, net: row.net });
+      observed.set(key, rows.slice(-historyLimit));
+    }
+    let reserved = 0;
+    for (const position of open.values()) reserved += position.notional;
+    if (ranked) {
+      group.sort((a, b) => {
+        const left = dynamicRank(a);
+        const right = dynamicRank(b);
+        return (
+          priorityOrder(a.pooledValidationPf, b.pooledValidationPf) ||
+          priorityOrder(
+            a.pooledValidationSamples,
+            b.pooledValidationSamples,
+          ) ||
+          right.tier - left.tier ||
+          priorityOrder(left.pf, right.pf) ||
+          right.samples - left.samples ||
+          priorityOrder(a.axisPriority, b.axisPriority) ||
+          turn(a) - turn(b) ||
+          a.lane.localeCompare(b.lane)
+        );
+      });
+    } else {
+      group.sort((a, b) => turn(a) - turn(b) || a.lane.localeCompare(b.lane));
+    }
+    for (const trade of group) {
+      if (continuation) {
+        continuationStats!.candidates++;
+        const key = pathKey(trade);
+        const shadow = observed.get(key) ?? [];
+        const actual = allocated.get(key) ?? [];
+        const floors = continuation.floors?.get(key);
+        const floor = floors?.minPf ?? continuation.minPf;
+        const recentFloor =
+          floors?.recentMinPf ?? continuation.recentMinPf ?? floor;
+        const shadowGate = pfCheck(shadow, floor, recentFloor);
+        const actualGate = pfCheck(actual, floor, recentFloor);
+        if (shadowGate.mature || actualGate.mature) continuationStats!.mature++;
+        const latestActualExit =
+          actual.at(-1)?.exitBar ?? Number.NEGATIVE_INFINITY;
+        const freshShadow = shadow.filter(
+          (row) => row.exitBar > latestActualExit,
+        );
+        const recoveryGate = pfCheck(freshShadow, floor, recentFloor);
+        if (
+          actualGate.mature &&
+          !actualGate.passed &&
+          recoveryGate.passed &&
+          recoveryGate.mature
+        )
+          continuationStats!.requalified++;
+        const passes = actualGate.mature
+          ? actualGate.passed || (recoveryGate.mature && recoveryGate.passed)
+          : shadowGate.mature && shadowGate.passed;
+        if (!shadowGate.mature && !actualGate.mature)
+          continuationStats!.unseasoned++;
+        if (!passes) {
+          continuationStats!.blocked++;
+          continue;
+        }
+        if (actual.length >= minimumSamples) continuationStats!.actualRanked++;
       }
-      market.add(key);
+      if (trade.config) {
+        let market = seen.get(trade.base);
+        if (!market) seen.set(trade.base, (market = new Set()));
+        const key = `${trade.config}:${trade.side}:${trade.notional}`;
+        if (market.has(key)) {
+          allocation.duplicate++;
+          continue;
+        }
+        market.add(key);
+      }
+      if (open.has(trade.base)) allocation.occupied++;
+      else if (open.size >= cap) allocation.concurrent++;
+      else if (reserved + trade.notional > notional + 1e-8)
+        allocation.notional++;
+      else {
+        open.set(trade.base, trade);
+        reserved += trade.notional;
+        selected.push(trade);
+      }
     }
-    if (open.has(trade.base)) allocation.occupied++;
-    else if (open.size >= cap) allocation.concurrent++;
-    else if (reserved + trade.notional > notional + 1e-8) allocation.notional++;
-    else {
-      open.set(trade.base, trade);
-      reserved += trade.notional;
-      trades[write++] = trade;
-    }
+    from = to;
   }
-  trades.length = write;
-  return {
+  trades.length = 0;
+  for (const trade of selected) trades.push(trade);
+  const result = {
     allocation,
     overlap:
       allocation.duplicate +
@@ -2979,6 +3209,9 @@ export function allocateReplay(
       allocation.concurrent +
       allocation.notional,
   };
+  return continuationStats
+    ? { ...result, continuation: continuationStats }
+    : result;
 }
 
 function summarizeEnd(
@@ -3025,6 +3258,12 @@ function* scanSim(
   const span = intervalMin * 60_000;
   if (!scope) checkSimTape(input);
   const m = scope?.market ?? buildMarket(input.bases, input.series);
+  const continuationSeeds =
+    scope?.continuationSeeds ??
+    new Map<string, { exitBar: number; net: number }[]>();
+  const continuationFloors =
+    scope?.continuationFloors ??
+    new Map<string, { minPf: number; recentMinPf: number }>();
   const nBars = m.t.length;
   const dayBars = Math.max(1, Math.round((24 * 60) / intervalMin));
   const forwardDays = input.forwardDays ?? 5;
@@ -3401,13 +3640,23 @@ function* scanSim(
               ) -
               (alignment === 1 && !useExec ? 0.25 : 0)
             : -Infinity;
-        return { stage, rows, val, stress, held, reason, score, pfSource: useExec ? "exec" as const : "real" as const };
+        return {
+          stage,
+          rows,
+          val,
+          stress,
+          held,
+          reason,
+          score,
+          pfSource: useExec ? ("exec" as const) : ("real" as const),
+        };
       });
       const qualifiedSets = validations
         .filter((row) => row.reason === "qualified")
         .sort((a, b) => b.score - a.score);
-      const pooledExecRows = [...new Set(qualifiedSets.flatMap(({ stage }) => stage.exec))]
-        .sort((a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar);
+      const pooledExecRows = [
+        ...new Set(qualifiedSets.flatMap(({ stage }) => stage.exec)),
+      ].sort((a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar);
       const pooledExecValidation = statsOf(pooledExecRows, equity0, true);
       const pick =
         qualifiedSets[0] ??
@@ -3454,19 +3703,32 @@ function* scanSim(
                 pfSource,
                 realPf: roundPf(statsOf(stage.real, equity0).pf),
                 execPf: roundPf(statsOf(stage.exec, equity0).pf),
-                minPf: pfSource === "exec"
-                  ? Math.max(
-                      effectiveMinPf(rule.lastPf, stage.window.short, rule.autoPf ?? false, rule.autoMargin),
-                      effectiveMinPf(rule.lastPf, endShort, rule.autoPf ?? false, rule.autoMargin),
-                    )
-                  : laneCoordinationFloor(1.25, val.trades),
+                minPf:
+                  pfSource === "exec"
+                    ? Math.max(
+                        effectiveMinPf(
+                          rule.lastPf,
+                          stage.window.short,
+                          rule.autoPf ?? false,
+                          rule.autoMargin,
+                        ),
+                        effectiveMinPf(
+                          rule.lastPf,
+                          endShort,
+                          rule.autoPf ?? false,
+                          rule.autoMargin,
+                        ),
+                      )
+                    : laneCoordinationFloor(1.25, val.trades),
                 execThin: stage.execThin,
                 reason,
               }))
             : undefined,
         entryRejects: lane.entryRejects,
         execValidationTrades: pooledExecValidation.trades,
-        execValidationPf: pooledExecValidation.trades ? roundPf(pooledExecValidation.pf) : undefined,
+        execValidationPf: pooledExecValidation.trades
+          ? roundPf(pooledExecValidation.pf)
+          : undefined,
         stressValidationPf: pick?.stress ? roundPf(pick.stress.pf) : undefined,
         directionalEvidence,
         historyPf: directionalEvidence
@@ -3500,7 +3762,8 @@ function* scanSim(
           loPf: pick.held,
           recentPf: raw.recentPf,
           pooledValidationPf:
-            pooledExecValidation.trades >= 4 && !Number.isNaN(pooledExecValidation.pf)
+            pooledExecValidation.trades >= 4 &&
+            !Number.isNaN(pooledExecValidation.pf)
               ? pooledExecValidation.pf
               : pick.val.pf,
           pooledValidationSamples:
@@ -3657,6 +3920,17 @@ function* scanSim(
         const eligibleSets = stage.projections.filter(
           (row) => row.exec.length > 0,
         );
+        for (const set of eligibleSets) {
+          const key = replayContinuationKey(set.key, set.side);
+          continuationSeeds.set(
+            key,
+            closedExecContinuationSeed(set.allCore, preEnd),
+          );
+          continuationFloors.set(key, {
+            minPf: Math.max(1.35, rule.minPf, rule.lastPf),
+            recentMinPf: Math.max(1.25, rule.lastPf),
+          });
+        }
         const allocatedSets = historicalSelection
           ? eligibleSets.filter((row) => candidate?.permittedSets?.has(row.key))
           : eligibleSets;
@@ -3673,8 +3947,18 @@ function* scanSim(
                 realPf: statsOf(row.real, equity0).pf,
                 execPf: statsOf(row.exec, equity0).pf,
                 minPf: Math.max(
-                  effectiveMinPf(rule.lastPf, row.window.short, rule.autoPf ?? false, rule.autoMargin),
-                  effectiveMinPf(rule.lastPf, endShort, rule.autoPf ?? false, rule.autoMargin),
+                  effectiveMinPf(
+                    rule.lastPf,
+                    row.window.short,
+                    rule.autoPf ?? false,
+                    rule.autoMargin,
+                  ),
+                  effectiveMinPf(
+                    rule.lastPf,
+                    endShort,
+                    rule.autoPf ?? false,
+                    rule.autoMargin,
+                  ),
                 ),
                 execThin: row.execThin,
                 reason: "qualified",
@@ -3695,6 +3979,20 @@ function* scanSim(
           for (const child of coordinated) {
             const rows = child.rows.filter((row) => row.entryBar >= preEnd);
             if (!rows.length) continue;
+            const key = replayContinuationKey(child.key, rows[0]!.side);
+            continuationSeeds.set(
+              key,
+              child.rows
+                .filter(
+                  (row) => row.exitBar < preEnd && Number.isFinite(row.net),
+                )
+                .slice(-60)
+                .map(({ exitBar, net }) => ({ exitBar, net })),
+            );
+            continuationFloors.set(key, {
+              minPf: Math.max(1.35, rule.minPf, rule.lastPf),
+              recentMinPf: Math.max(1.25, rule.lastPf),
+            });
             status.axisCoordination.sets++;
             status.axisCoordination.entries += rows.length;
             const holdout = historicalSelection
@@ -3864,6 +4162,7 @@ function* scanSim(
   let fitNote = "";
   let overlap = 0;
   let allocation: ExecReplay["allocation"];
+  let continuationSummary: ExecReplay["continuation"];
 
   const volumeFor = (cfg: Config) => {
     const volume =
@@ -3974,12 +4273,28 @@ function* scanSim(
         }
         fwd.length = 0;
       } else {
-        ({ allocation, overlap } = allocateReplay(
+        ({
+          allocation,
+          overlap,
+          continuation: continuationSummary,
+        } = allocateReplay(
           fwd,
           m.bases.length,
           notional,
           input.maxConcurrent ?? 4,
           historicalSelection || evidenceRule !== null,
+          evidenceRule
+            ? {
+                minPf: Math.max(1.35, evidenceRule.minPf, evidenceRule.lastPf),
+                recentMinPf: Math.max(1.25, evidenceRule.lastPf),
+                autoPf: evidenceRule.autoPf,
+                autoMargin: evidenceRule.autoMargin,
+                minSamples: 12,
+                maxSamples: 60,
+                seeds: continuationSeeds,
+                floors: continuationFloors,
+              }
+            : undefined,
         ));
       }
     }
@@ -4271,6 +4586,7 @@ function* scanSim(
         ),
         overlap,
         allocation,
+        continuation: continuationSummary,
       }
     : undefined;
   const book = { ...bookStats, mode, label };
@@ -4307,6 +4623,9 @@ function* scanSim(
     evidenceRule
       ? `Block checks independent older and recent samples per lane, with no qualifying-lane fallback. Every qualified set reaches Axis allocation. Duplicate physical entries and concurrent risk limits are applied after evaluation. Indication pauses are side-specific: ${input.indicationWinPauseMin ?? 0} minutes after wins, ${input.indicationLossPauseMin ?? 0} after losses; automatic adjustment ${input.autoIndicationPause ? "uses the last 12–60 closes per lane and direction" : "is off"}. Replay loss pause adds ${input.blockPauseBars ?? 0} bars.`
       : `Windows are disjoint: long, then short, then last. Neutral profit factor is ${NEUTRAL_PF.toFixed(2)} (wins equal losses). A block at 1.00 is not a pass. The last block may sit under the full minimum, but not under ${lastFloor(minPf0).toFixed(2)}. The recent half of validation has to clear ${Math.max(minPf0, 1.35).toFixed(2)}, and the gated slice has to clear ${Math.max(minPf0, 1.25).toFixed(2)}. Among lanes that already clear that bar, more orders rank above a hotter book with only a few closes. A print hotter than 2.2 loses rank. Forward entries still have to pass the same blocks. Chosen L${gate?.longN ?? longN} / S${gate?.shortN ?? shortN} / N${gate?.lastN ?? lastN} / pos ${gate?.posNeed ?? posNeed0}.`,
+    evidenceRule
+      ? `Realized continuation is checked per exact Exec set and direction on the latest 12–60 closed forward outcomes. Mature lanes must clear their pooled and recent PF floors. A failing actual lane can resume only after twelve newer closed lane outcomes requalify it; unallocated but valid lane outcomes continue to be monitored for recovery.`
+      : `No realized-continuation gate is applied to this non-evidence replay.`,
     evidenceRule && !historicalSelection
       ? `Physical allocation permits ${input.maxConcurrent ?? 4} concurrent positions within one replay notional budget, after every enabled set has been evaluated.`
       : `The PF:orders ratio is ${ratio} (1–10, default 4). Comparison scoring uses the weakest validation component and caps its ranking PF at 1.8.`,
@@ -4379,6 +4698,8 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
     baseline: [],
     execIncoming: [],
     execPassed: [],
+    continuationSeeds: new Map(),
+    continuationFloors: new Map(),
   };
   let report: SimReport | undefined;
   const coverage: NonNullable<SimReport["symbolCoverage"]> = [];
@@ -4420,12 +4741,31 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
   const result = report!;
   const equity = input.equity ?? 10_000;
   const barMs = input.intervalMin * 60_000;
-  const { allocation, overlap } = allocateReplay(
+  const { allocation, overlap, continuation } = allocateReplay(
     scope.proposals,
     input.bases.length,
     input.notional ?? 6000,
     input.maxConcurrent ?? 4,
     input.entryPolicy === "evidence",
+    input.entryPolicy === "evidence"
+      ? {
+          minPf: Math.max(
+            1.35,
+            input.evidence?.minPf ?? REPLAY_EVIDENCE.minPf,
+            input.evidence?.lastPf ?? REPLAY_EVIDENCE.lastPf,
+          ),
+          recentMinPf: Math.max(
+            1.25,
+            input.evidence?.lastPf ?? REPLAY_EVIDENCE.lastPf,
+          ),
+          autoPf: input.evidence?.autoPf ?? REPLAY_EVIDENCE.autoPf,
+          autoMargin: input.evidence?.autoMargin ?? REPLAY_EVIDENCE.autoMargin,
+          minSamples: 12,
+          maxSamples: 60,
+          seeds: scope.continuationSeeds,
+          floors: scope.continuationFloors,
+        }
+      : undefined,
   );
   const byExit = (a: ClosedTrade, b: ClosedTrade) =>
     a.exitBar - b.exitBar || a.entryBar - b.entryBar;
@@ -4482,6 +4822,7 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
           belowPf,
           overlap,
           allocation,
+          continuation,
           end: summarizeEnd(result.exec.end?.short ?? 0, endBySymbol),
           incoming: statsOf(scope.execIncoming.sort(byExit), equity),
           passed: statsOf(scope.execPassed.sort(byExit), equity),
@@ -4510,7 +4851,7 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
     notes: [
       `All ${coverage.length} symbols were walked through the final candle. Evidence belongs to one market, direction and exact config. Physical allocation runs once after all symbol candidates are collected.`,
       ...result.notes.filter((note) =>
-        /^(Physical allocation|Replay holds|Booked round-trip|Stage Last-N)/.test(
+        /^(Physical allocation|Replay holds|Booked round-trip|Stage Last-N|Realized continuation)/.test(
           note,
         ),
       ),

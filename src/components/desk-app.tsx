@@ -727,9 +727,7 @@ function RiskPanel({
             className="min-h-20 rounded border border-line bg-bg p-2 font-mono text-xs text-fg"
             value={form.stepPfByStep}
             aria-label="TP target step PF overrides"
-            onChange={(e) =>
-              setForm({ ...form, stepPfByStep: e.target.value })
-            }
+            onChange={(e) => setForm({ ...form, stepPfByStep: e.target.value })}
           />
           <span>Key 2 means a 0.2% target step; values must exceed 1.</span>
         </label>
@@ -1091,7 +1089,8 @@ function SimPanel({
               {sim.exec.incoming.trades} opportunities at PF{" "}
               {showPf(sim.exec.incoming.pf)}
               {" → "}
-              {sim.exec.passed.trades} passed candidates at PF {showPf(sim.exec.passed.pf)}
+              {sim.exec.passed.trades} passed candidates at PF{" "}
+              {showPf(sim.exec.passed.pf)}
               {" → Executed "}
               {sim.exec.executed?.trades ?? sim.book.trades} at PF{" "}
               {showPf(sim.exec.executed?.pf ?? sim.book.pf)}
@@ -1114,6 +1113,17 @@ function SimPanel({
               {" · "}
               {sim.exec.allocation.concurrent} position limit ·{" "}
               {sim.exec.allocation.notional} notional limit
+            </p>
+          )}
+          {sim.exec?.continuation && (
+            <p className="text-xs text-muted">
+              Continuation PF · {sim.exec.continuation.minSamples}–
+              {sim.exec.continuation.maxSamples} closed samples ·{" "}
+              {sim.exec.continuation.mature} mature candidate checks ·{" "}
+              {sim.exec.continuation.unseasoned} awaiting 12 exact Exec core closes ·{" "}
+              {sim.exec.continuation.blocked} blocked ·{" "}
+              {sim.exec.continuation.requalified} fresh-history requalifications
+              · {sim.exec.continuation.actualRanked} ranked by allocated closes
             </p>
           )}
           {sim.entryHours && (
@@ -1346,19 +1356,22 @@ function SimPanel({
                             )}
                             {l.block.stageValidation?.map((path) => (
                               <p key={`validation-${path.key}`}>
-                                Validation {path.key} · {path.side} L{path.window.long}/
-                                S{path.window.short}/N{path.window.last} ·{" "}
-                                {path.real} Real / {path.exec} Exec closes · PF{" "}
-                                {path.pfSource} {showPf(path.pf)} (min {showPf(path.minPf)}) ·
-                                Real {showPf(path.realPf)} / Exec {showPf(path.execPf)} · {path.reason}
+                                Validation {path.key} · {path.side} L
+                                {path.window.long}/ S{path.window.short}/N
+                                {path.window.last} · {path.real} Real /{" "}
+                                {path.exec} Exec closes · PF {path.pfSource}{" "}
+                                {showPf(path.pf)} (min {showPf(path.minPf)}) ·
+                                Real {showPf(path.realPf)} / Exec{" "}
+                                {showPf(path.execPf)} · {path.reason}
                               </p>
                             ))}
                             {l.block.stageForward?.map((path) => (
                               <p key={`forward-${path.key}`}>
-                                Forward {path.key} · {path.side} L{path.window.long}/
-                                S{path.window.short}/N{path.window.last} · {path.real} Real /{" "}
-                                {path.exec} Exec closes · Exec PF {showPf(path.execPf)}{" "}
-                                (min {showPf(path.minPf)})
+                                Forward {path.key} · {path.side} L
+                                {path.window.long}/ S{path.window.short}/N
+                                {path.window.last} · {path.real} Real /{" "}
+                                {path.exec} Exec closes · Exec PF{" "}
+                                {showPf(path.execPf)} (min {showPf(path.minPf)})
                               </p>
                             ))}
                             {l.block.blockForward?.map((b) => (

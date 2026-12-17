@@ -1,4 +1,12 @@
-import { liveStageEvidence, rankPooledExecutionCandidates } from "./progression";
+import {
+  appendClosedOutcome,
+  evaluateRealizedContinuation,
+  liveStageEvidence,
+  pooledContinuationGate,
+  rankPooledExecutionCandidates,
+  REALIZED_CONTINUATION_MIN_SAMPLES,
+  type ClosedOutcome,
+} from "./progression";
 import { BASE_LONG_NS, stageGrid } from "./stage-tree";
 import { closedMinuteHistory, nextScanBatch, syncScanQueue } from "./scan";
 import { BASE_SHORT_NS, REPLAY_EVIDENCE } from "./evidence";
@@ -183,7 +191,7 @@ interface Desk {
   firstFillDay: string;
   lock: boolean;
   executionEvidence: Map<string, { ts: number; net: number }[]>;
-  indicationResults: Map<string, { ts: number; net: number }[]>;
+  indicationResults: Map<string, ClosedOutcome[]>;
   indicationPauseUntil: Map<string, number>;
   executionEvidenceGcAt?: number;
   indicationResultsGcAt?: number;
@@ -405,6 +413,11 @@ function executionKey(
   ]);
 }
 
+/** Close a position through the venue it was actually opened on, even if the desk mode changes. */
+function positionIsSigned(p: Pos) {
+  return p.evidence ? !p.evidence.paper : p.signedBook !== undefined;
+}
+
 function stageGridOf(s: Settings) {
   const grid = stageGrid(BASE_SHORT_NS, BASE_LONG_NS);
   if (s.stageMainShort) grid.main.short = [0, s.stageMainShort];
@@ -421,9 +434,9 @@ function exactNets(d: Desk, key: string, now: number) {
     .map(({ net }) => net);
 }
 
-function stageEvidenceOf(d: Desk, key: string, now: number) {
+function configuredMinPf(d: Desk) {
   const stepPfRules = stepPfRulesFromSettings(d.settings);
-  const minPf = tpStepFloor(
+  return tpStepFloor(
     d.settings.minPf,
     [d.settings.tp1, d.settings.tp2, d.settings.tp3].map((tp) => ({
       tpPercent: tp * 100,
@@ -431,6 +444,9 @@ function stageEvidenceOf(d: Desk, key: string, now: number) {
     })),
     stepPfRules,
   );
+}
+
+function stageEvidenceOf(d: Desk, key: string, now: number) {
   return liveStageEvidence(
     exactNets(d, key, now),
     key,
@@ -439,15 +455,35 @@ function stageEvidenceOf(d: Desk, key: string, now: number) {
       last: d.settings.evidenceLast,
       autoPf: d.settings.autoPf === 1,
     },
-    minPf,
+    configuredMinPf(d),
     stageGridOf(d.settings),
   );
 }
 
+function realizedContinuationOf(d: Desk, key: string, now: number) {
+  const outcomes = (d.indicationResults.get(key) ?? []).filter(
+    ({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now,
+  );
+  return evaluateRealizedContinuation(
+    outcomes,
+    configuredMinPf(d),
+    d.settings.autoPf === 1,
+  );
+}
+
 function eligibleEvidence(d: Desk, key: string, now: number) {
-  return stageEvidenceOf(d, key, now).some(
+  const eligibleExec = stageEvidenceOf(d, key, now).filter(
     (set) => set.stage === "exec" && set.eligible,
   );
+  if (!eligibleExec.length || !realizedContinuationOf(d, key, now).passed)
+    return false;
+  const pooled = eligibleExec[0]!;
+  return pooledContinuationGate(
+    pooled.pooledPf,
+    pooled.pooledSamples,
+    configuredMinPf(d),
+    d.settings.autoPf === 1,
+  ).passed;
 }
 
 function axisPauseRemaining(d: Desk, key: string) {
@@ -476,18 +512,30 @@ function accrueEvidence(
   }
   if (!final) return;
   if (!evidence.paper) {
-    // Signed profits cannot qualify a lane. An adverse or unverified close revokes its paper qualification.
-    if (!evidence.valid || evidence.net <= 0)
+    // Signed outcomes are kept in the realized-close ledger below. Only an
+    // unknown close invalidates the independent paper qualification chain.
+    if (!evidence.valid || !Number.isFinite(evidence.net))
       d.executionEvidence.delete(evidence.key);
     return;
   }
-  if (!evidence.valid || !Number.isFinite(evidence.net)) return;
+  if (!evidence.valid || !Number.isFinite(evidence.net)) {
+    // Unknown closes invalidate the proof chain. A known loss is a sample and
+    // must remain in the PF denominator instead of erasing prior history.
+    d.executionEvidence.delete(evidence.key);
+    return;
+  }
   const ts = Date.now();
   const prior = d.executionEvidence.get(evidence.key) ?? [];
-  d.executionEvidence.set(
-    evidence.key,
-    [...prior, { ts, net: evidence.net }].slice(-EVIDENCE_LIMIT),
+  const next = appendClosedOutcome(
+    prior.map((row) => ({ ...row, source: "paper" as const })),
+    { ts, net: evidence.net, source: "paper" as const },
+    EVIDENCE_LIMIT,
   );
+  if (next)
+    d.executionEvidence.set(
+      evidence.key,
+      next.map(({ ts, net }) => ({ ts, net })),
+    );
   if (ts - (d.executionEvidenceGcAt ?? 0) >= 60_000) {
     d.executionEvidenceGcAt = ts;
     for (const [key, rows] of d.executionEvidence) {
@@ -1120,9 +1168,18 @@ async function consider(d: Desk, base: Base) {
       const key = executionKey(d, venue, base, signal.side, signal.kind, trail);
       const closes = exactNets(d, key, now);
       const sets = stageEvidenceOf(d, key, now);
-      const eligibleExec = sets.filter((set) => set.stage === "exec" && set.eligible);
+      const eligibleExec = sets.filter(
+        (set) => set.stage === "exec" && set.eligible,
+      );
       const passed = eligibleExec.length > 0;
       const pooled = eligibleExec[0];
+      const continuation = realizedContinuationOf(d, key, now);
+      const pooledGate = pooledContinuationGate(
+        pooled?.pooledPf ?? null,
+        pooled?.pooledSamples ?? 0,
+        configuredMinPf(d),
+        d.settings.autoPf === 1,
+      );
       const cooldown = (d.indicationPauseUntil.get(key) ?? 0) > now;
       if (!cooldown) d.indicationPauseUntil.delete(key);
       return {
@@ -1133,7 +1190,19 @@ async function consider(d: Desk, base: Base) {
         passed,
         pooledPf: pooled?.pooledPf ?? null,
         pooledSamples: pooled?.pooledSamples ?? 0,
-        recentPriority: eligibleExec.reduce((best, set) => Math.max(best, set.priority), 0),
+        pooledPassed: pooledGate.passed,
+        pooledMinPf: pooledGate.minPf,
+        realizedPf: continuation.pf,
+        realizedSamples: continuation.samples,
+        realizedPassed: continuation.passed,
+        realizedState: continuation.state,
+        realizedRecentPf: continuation.recentPf,
+        realizedMinPf: continuation.minPf,
+        realizedRecentMinPf: continuation.recentMinPf,
+        recentPriority: eligibleExec.reduce(
+          (best, set) => Math.max(best, set.priority),
+          0,
+        ),
         cooldown,
         pause: axisPauseRemaining(d, key),
         space: openCount[signal.side] < d.settings.axisCont,
@@ -1145,6 +1214,8 @@ async function consider(d: Desk, base: Base) {
       check.pause === 0 &&
       !check.cooldown &&
       check.space &&
+      (d.mode !== "LIVE" || check.pooledPassed) &&
+      (d.mode !== "LIVE" || check.realizedPassed) &&
       (d.mode === "PAPER" || (venue === "bingx" && check.passed)),
   );
   const cursor = d.ideaCursor[base] ?? 0;
@@ -1155,19 +1226,28 @@ async function consider(d: Desk, base: Base) {
       0,
     );
     const minimum = BASE_LONG_NS[0] + BASE_SHORT_NS[0];
+    const realizedBlocked =
+      d.mode === "LIVE" &&
+      checks.find((row) => row.passed && !row.realizedPassed);
+    const pooledBlocked =
+      d.mode === "LIVE" && checks.find((row) => row.passed && !row.pooledPassed);
     const reason = !checks.length
       ? "no active signal"
       : d.mode === "LIVE" && venue !== "bingx"
         ? "venue not enabled for signed entry"
-        : d.mode === "LIVE" && !checks.some((row) => row.passed)
-          ? samples < minimum
-            ? `Base samples ${samples}/${minimum} across ${checks.length} exact lanes`
-            : `Stage Last-N failed on ${checks.length} exact lanes`
-          : checks.every((row) => !row.space)
-            ? "axis count"
-            : checks.some((row) => row.cooldown)
-              ? "indication cooldown"
-              : "axis pause";
+        : realizedBlocked
+          ? `realized continuation PF ${realizedBlocked.realizedPf === null ? "—" : Number.isFinite(realizedBlocked.realizedPf) ? realizedBlocked.realizedPf.toFixed(2) : "∞"} (recent ${realizedBlocked.realizedRecentPf === null ? "—" : Number.isFinite(realizedBlocked.realizedRecentPf) ? realizedBlocked.realizedRecentPf.toFixed(2) : "∞"}) on ${realizedBlocked.realizedSamples} closes is below ${realizedBlocked.realizedMinPf?.toFixed(2) ?? "minimum"}/${realizedBlocked.realizedRecentMinPf?.toFixed(2) ?? "minimum"}; fresh paper revalidation required`
+          : d.mode === "LIVE" && !checks.some((row) => row.passed)
+            ? samples < minimum
+              ? `Base samples ${samples}/${minimum} across ${checks.length} exact lanes`
+              : `Stage Last-N failed on ${checks.length} exact lanes`
+            : pooledBlocked
+              ? `pooled Exec PF ${pooledBlocked.pooledPf === null ? "—" : Number.isFinite(pooledBlocked.pooledPf) ? pooledBlocked.pooledPf.toFixed(2) : "∞"} on ${pooledBlocked.pooledSamples} closes is below ${pooledBlocked.pooledMinPf.toFixed(2)} or needs ${REALIZED_CONTINUATION_MIN_SAMPLES} samples`
+              : checks.every((row) => !row.space)
+              ? "axis count"
+              : checks.some((row) => row.cooldown)
+                ? "indication cooldown"
+                : "axis pause";
     log(d, `SKIP ${venue.toUpperCase()} ${base} ${reason}`);
     skip(reason);
     agent(d, "FLASH", "waiting", "wait");
@@ -1185,7 +1265,7 @@ async function consider(d: Desk, base: Base) {
   agent(
     d,
     "VAULT",
-    `${base} ${kind} ${trail} → ${lean} · pooled Exec PF ${next.pooledPf === null ? "—" : Number.isFinite(next.pooledPf) ? next.pooledPf.toFixed(2) : "∞"} on ${next.pooledSamples} closes · ${checks.length} lanes evaluated`,
+    `${base} ${kind} ${trail} → ${lean} · Exec PF ${next.pooledPf === null ? "—" : Number.isFinite(next.pooledPf) ? next.pooledPf.toFixed(2) : "∞"} on ${next.pooledSamples} proof closes · live PF ${next.realizedPf === null ? "—" : Number.isFinite(next.realizedPf) ? next.realizedPf.toFixed(2) : "∞"} (recent ${next.realizedRecentPf === null ? "—" : Number.isFinite(next.realizedRecentPf) ? next.realizedRecentPf.toFixed(2) : "∞"}) on ${next.realizedSamples} closes (${next.realizedState}) · ${checks.length} lanes evaluated`,
     "run",
   );
   const axis = sequentialOnNets(
@@ -1577,7 +1657,8 @@ async function flatten(
     p.evidence?.paper && walked.ok && book && Date.now() - book.ts <= 12_000
       ? walked.vwap
       : null;
-  if (d.mode === "LIVE") {
+  const signed = positionIsSigned(p);
+  if (signed) {
     const closed = priorReduction ?? (await sendReduce(d, p, p.qty));
     if ("error" in closed) {
       log(
@@ -1592,7 +1673,7 @@ async function flatten(
     px = proofPrice ?? px;
     if (closed.qty + 1e-12 < p.qty) {
       accrueEvidence(d, p, closed.qty, proofPrice, false);
-      creditExit(d, p, px, closed.qty, true);
+      creditExit(d, p, px, closed.qty, signed);
       const oldQty = p.qty;
       p.qty = Number((p.qty - closed.qty).toFixed(12));
       p.margin *= p.qty / oldQty;
@@ -1605,7 +1686,7 @@ async function flatten(
     }
   }
   accrueEvidence(d, p, p.qty, proofPrice, true);
-  creditExit(d, p, px, p.qty, d.mode === "LIVE");
+  creditExit(d, p, px, p.qty, signed);
   const net = (p.exitNet ?? 0) - p.fees;
   d.trades += 1;
   const lost = net < 0;
@@ -1621,12 +1702,16 @@ async function flatten(
       "warn",
     );
   }
-  if (p.evidence) {
+  if (p.evidence?.valid && Number.isFinite(p.evidence.net)) {
     const ts = Date.now();
     const prior = d.indicationResults.get(p.evidence.key) ?? [];
     const results = [
       ...prior.filter((row) => row.ts > ts - EVIDENCE_MAX_AGE_MS),
-      { ts, net },
+      {
+        ts,
+        net,
+        source: p.evidence.paper ? ("paper" as const) : ("live" as const),
+      },
     ].slice(-60);
     d.indicationResults.set(p.evidence.key, results);
     if (ts - (d.indicationResultsGcAt ?? 0) >= 60_000) {
@@ -1714,11 +1799,12 @@ async function flatten(
 }
 
 async function takeTier(d: Desk, p: Pos, mark: number) {
+  const signed = positionIsSigned(p);
   const frac =
     p.tier === 0 ? d.settings.tp1Frac : p.tier === 1 ? d.settings.tp2Frac : 1;
   const bookId = p.signedBook;
   const contract =
-    d.mode === "LIVE" && p.venue === "bingx" && bookId
+    signed && p.venue === "bingx" && bookId
       ? await bingxContract(p.base, bookId)
       : null;
   if (contract && "error" in contract) {
@@ -1759,7 +1845,7 @@ async function takeTier(d: Desk, p: Pos, mark: number) {
       if (walk.ok) proofPrice = walk.vwap;
     }
   }
-  if (d.mode === "LIVE") {
+  if (signed) {
     const closed = await sendReduce(d, p, cut);
     if ("error" in closed) {
       log(
@@ -1778,7 +1864,7 @@ async function takeTier(d: Desk, p: Pos, mark: number) {
     proofPrice = closed.avgPrice;
   }
   accrueEvidence(d, p, cut, proofPrice, false);
-  const net = creditExit(d, p, proofPrice ?? mark, cut, d.mode === "LIVE");
+  const net = creditExit(d, p, proofPrice ?? mark, cut, signed);
   const prevQty = p.qty;
   p.qty = Number((p.qty - cut).toFixed(12));
   if (prevQty > 0) p.margin = p.margin * (p.qty / prevQty);
