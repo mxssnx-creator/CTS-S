@@ -17,6 +17,8 @@ export interface StageLane<T> {
   window: StageWindow;
   rows: readonly T[];
   input: readonly T[];
+  /** Rows that passed this stage's core PF windows, before Exec end confirmation. */
+  coreRows: readonly T[];
   pending: readonly T[];
   rejected: readonly T[];
   /** Entry-time score from the exact positive PF windows; never uses this row's outcome. */
@@ -82,13 +84,14 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       if (!required && !allow && !confirm) {
         reached[stage]++;
         if (options.inspect) options.inspect(stage, window, parent, 1, 0, parent.filter(options.include).length);
-        options.visit({ key, parentKey, stage, window, rows: parent, input: parent, pending: [], rejected: [], priorities: new Map() });
+        options.visit({ key, parentKey, stage, window, rows: parent, input: parent, coreRows: stage === "exec" ? parent : [], pending: [], rejected: [], priorities: new Map() });
         if (stage !== "exec" && (!options.candidate || parent.at(-1) === options.candidate)) visit(parent, key, depth + 1, prefix);
         continue;
       }
       let thin = 0;
       let inRange = 0;
       const rows: T[] = [];
+      const coreRows: T[] = [];
       const afterBase = allow ? [] as T[] : rows;
       const pending: T[] = [];
       const rejected: T[] = [];
@@ -129,6 +132,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
             prefix.losses[shortEnd]! - prefix.losses[shortStart]! >= 1)));
         const core = longOk && shortOk && (!n || clearsNeutral(inverseLastPf, lastFloor));
         if (core) {
+          if (stage === "exec") coreRows.push(row);
           const endReady = !confirm || (confirmationCount >= confirm && unknown === 0 && gains > losses && gains >= confirmFloor * losses);
           if (confirm && reported) options.inspectEnd?.(key, row, endReady ? "passed" : confirmationCount < confirm ? "insufficient" : "below-pf");
           if (endReady) {
@@ -163,7 +167,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       if (rows.length) reached[stage]++;
       options.inspect?.(stage, window, rows, Number(rows.length > 0), thin, inRange);
       if (rows.length || stage === "exec") options.visit({ key, parentKey, stage, window,
-        rows, input: parent, pending, rejected, priorities });
+        rows, input: parent, coreRows, pending, rejected, priorities });
       if (afterBase.length && stage !== "exec" && (!options.candidate || afterBase.at(-1) === options.candidate)) {
         visit(afterBase, key, depth + 1);
       }

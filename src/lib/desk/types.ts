@@ -475,6 +475,16 @@ export interface ExecReplay {
     concurrent: number;
     notional: number;
   };
+  continuation?: {
+    minSamples: number;
+    maxSamples: number;
+    candidates: number;
+    mature: number;
+    unseasoned: number;
+    blocked: number;
+    requalified: number;
+    actualRanked: number;
+  };
 }
 
 export interface SimReport {
