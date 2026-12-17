@@ -19,6 +19,8 @@ export interface StageLane<T> {
   input: readonly T[];
   pending: readonly T[];
   rejected: readonly T[];
+  /** Entry-time score from the exact positive PF windows; never uses this row's outcome. */
+  priorities: ReadonlyMap<T, number>;
 }
 
 export function stageGrid(baseShort: readonly number[] = BASE_SHORT_NS, baseLong: readonly number[] = BASE_LONG_NS,
@@ -43,6 +45,12 @@ export function checkStageGrid(grid: StageGrid) {
       }
     }
   }
+}
+
+function pfPriority(pf: number | null, floor: number): number {
+  if (pf === null || Number.isNaN(pf)) return 0;
+  if (pf === Number.POSITIVE_INFINITY) return 4;
+  return Math.min(4, Math.max(0, pf / Math.max(1, floor)));
 }
 
 export function stageProgress<T extends { net: number }>(source: readonly T[], root: string, rule: EvidenceRule, grid: StageGrid, options: {
@@ -74,7 +82,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       if (!required && !allow && !confirm) {
         reached[stage]++;
         if (options.inspect) options.inspect(stage, window, parent, 1, 0, parent.filter(options.include).length);
-        options.visit({ key, parentKey, stage, window, rows: parent, input: parent, pending: [], rejected: [] });
+        options.visit({ key, parentKey, stage, window, rows: parent, input: parent, pending: [], rejected: [], priorities: new Map() });
         if (stage !== "exec" && (!options.candidate || parent.at(-1) === options.candidate)) visit(parent, key, depth + 1, prefix);
         continue;
       }
@@ -84,6 +92,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       const afterBase = allow ? [] as T[] : rows;
       const pending: T[] = [];
       const rejected: T[] = [];
+      const priorities = new Map<T, number>();
       const confirmations: number[] = [];
       let confirmationCount = 0;
       let gains = 0;
@@ -108,19 +117,32 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
         const shortEnd = i - n;
         const shortStart = shortEnd - s;
         const longStart = shortStart - l;
-        const longOk = l === 0 || (clearsNeutral(evidenceWindowPf(prefix, longStart, shortStart), longFloor) &&
+        const longPf = l ? evidenceWindowPf(prefix, longStart, shortStart) : null;
+        const shortPf = s ? evidenceWindowPf(prefix, shortStart, shortEnd) : null;
+        const inverseLastPf = n ? evidenceWindowPf(prefix, shortEnd, i, true) : null;
+        const longOk = l === 0 || (clearsNeutral(longPf, longFloor) &&
           (stage !== "base" || (prefix.wins[shortStart]! - prefix.wins[longStart]! >= 2 &&
             prefix.losses[shortStart]! - prefix.losses[longStart]! >= 2)));
-        const shortOk = s === 0 || (clearsNeutral(evidenceWindowPf(prefix, shortStart, shortEnd), shortFloor) &&
+        const shortOk = s === 0 || (clearsNeutral(shortPf, shortFloor) &&
           (stage !== "exec" || prefix.wins[shortEnd]! - prefix.wins[shortStart]! >= 2) &&
           (stage !== "base" || (prefix.wins[shortEnd]! - prefix.wins[shortStart]! >= 2 &&
             prefix.losses[shortEnd]! - prefix.losses[shortStart]! >= 1)));
-        const core = longOk && shortOk && (!n || clearsNeutral(evidenceWindowPf(prefix, shortEnd, i, true), lastFloor));
+        const core = longOk && shortOk && (!n || clearsNeutral(inverseLastPf, lastFloor));
         if (core) {
           const endReady = !confirm || (confirmationCount >= confirm && unknown === 0 && gains > losses && gains >= confirmFloor * losses);
           if (confirm && reported) options.inspectEnd?.(key, row, endReady ? "passed" : confirmationCount < confirm ? "insufficient" : "below-pf");
           if (endReady) {
             rows.push(row);
+            if (stage === "exec") {
+              const confirmationPf = losses > 0 ? gains / losses : gains > 0 ? Number.POSITIVE_INFINITY : 0;
+              const scoreParts = [
+                ...(l ? [pfPriority(longPf, longFloor)] : []),
+                ...(s ? [pfPriority(shortPf, shortFloor)] : []),
+                ...(confirm ? [pfPriority(confirmationPf, confirmFloor)] : []),
+              ];
+              // Negative-only Last is an independent qualification lane, not a positive-PF ranking input.
+              priorities.set(row, scoreParts.length ? Math.min(...scoreParts) : 0);
+            }
             if (allow?.(i)) afterBase.push(row);
           }
           else if (reported && confirmationCount < confirm) { insufficient[stage]++; thin++; pending.push(row); }
@@ -141,7 +163,7 @@ export function stageProgress<T extends { net: number }>(source: readonly T[], r
       if (rows.length) reached[stage]++;
       options.inspect?.(stage, window, rows, Number(rows.length > 0), thin, inRange);
       if (rows.length || stage === "exec") options.visit({ key, parentKey, stage, window,
-        rows, input: parent, pending, rejected });
+        rows, input: parent, pending, rejected, priorities });
       if (afterBase.length && stage !== "exec" && (!options.candidate || afterBase.at(-1) === options.candidate)) {
         visit(afterBase, key, depth + 1);
       }

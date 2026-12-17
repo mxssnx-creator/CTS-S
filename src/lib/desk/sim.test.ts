@@ -75,6 +75,29 @@ test("stop is filled when a bar hits both sides", () => {
   assert.equal(short?.price, 105);
 });
 
+test("ranked execution allocation prefers pooled validation PF before live-window PF", () => {
+  const proposal = (lane: string, priority: number, pooledValidationPf: number) => ({
+    base: 0,
+    entryBar: 10,
+    lane,
+    config: lane,
+    notional: 100,
+    exitBar: 12,
+    side: "long" as const,
+    net: lane === "strong" ? 5 : -5,
+    hour: 0,
+    reason: "tp",
+    stopRate: 0.01,
+    targetRate: 0.02,
+    axisPriority: priority,
+    pooledValidationPf,
+    pooledValidationSamples: 24,
+  });
+  const trades = [proposal("weak", 3, 1.05), proposal("strong", 1, 1.8)];
+  allocateReplay(trades, 1, 100, 1, true);
+  assert.deepEqual(trades.map((trade) => trade.lane), ["strong"]);
+});
+
 test("last 1 to 4 windows are independent", () => {
   const wins = precomputePosCounts([1, 1, 1, 1, 1]);
   assert.equal(wins[5], 4);
@@ -316,6 +339,14 @@ test("evidence mode stays flat when no position qualifies, even if the reference
   assert.equal(report.book.trades, 0);
   assert.equal(report.book.label, "FLAT");
   assert.equal(report.passed, 0);
+  assert.equal(report.exec!.executed!.trades, 0);
+  assert.ok(Number.isNaN(report.exec!.executed!.pf));
+  assert.ok(Number.isNaN(report.exec!.passed.pf));
+  assert.ok(
+    report.lanes
+      .filter((lane) => lane.block?.validationTrades === 0)
+      .every((lane) => Number.isNaN(lane.block!.validationPf)),
+  );
 });
 
 test("evidence mode accounts for every lane and excludes 60-minute execution", () => {
@@ -484,16 +515,32 @@ test("Stage windows spawn exact children and Axis cannot change their admissions
   );
   assert.deepEqual(eligible[1].rows, before);
   const fixed = stageGrid([6], [16], last);
+  const liveEvidence = (n: number) =>
+    liveStageEvidence(parent.slice(0, n).map((row) => row.net), "BTC:long:cfg-A", rule, 1.15, fixed);
   const qualifies = (n: number) =>
-    liveStageEvidence(
-      parent.slice(0, n).map((row) => row.net),
-      "BTC:long:cfg-A",
-      rule,
-      1.15,
-      fixed,
-    ).some((stage) => stage.stage === "exec" && stage.eligible);
+    liveEvidence(n).some((stage) => stage.stage === "exec" && stage.eligible);
   assert.equal(qualifies(61), false);
   assert.equal(qualifies(62), true);
+  const execEvidence = liveEvidence(parent.length).find((stage) => stage.stage === "exec" && stage.eligible)!;
+  assert.ok(execEvidence.pooledSamples > 0);
+  assert.ok((execEvidence.pooledPf ?? 0) > 1.15);
+  const { rankPooledExecutionCandidates } = await import("./progression.ts");
+  const choices = [
+    { key: "lower-pf", pooledPf: 1.35, pooledSamples: 60, probability: 0.7 },
+    { key: "higher-pf", pooledPf: 1.8, pooledSamples: 20, probability: 0.6 },
+  ];
+  assert.equal(rankPooledExecutionCandidates(choices, 0)[0]!.key, "higher-pf");
+  assert.equal(rankPooledExecutionCandidates([
+    { key: "weak-recent", pooledPf: null, pooledSamples: 0, recentPriority: 1.1 },
+    { key: "strong-recent", pooledPf: null, pooledSamples: 0, recentPriority: 1.8 },
+  ])[0]!.key, "strong-recent");
+  assert.deepEqual(
+    rankPooledExecutionCandidates([
+      { key: "first", pooledPf: 1.5, pooledSamples: 20 },
+      { key: "second", pooledPf: 1.5, pooledSamples: 20 },
+    ], 1).map((row) => row.key),
+    ["second", "first"],
+  );
 });
 
 test("Block Counts have scoped keys and only their own mature history can replace the matching parent", async () => {
@@ -558,6 +605,33 @@ test("Exec Short uses twenty closes before its separate negative Last window", a
     },
   });
   assert.deepEqual(exec, [999]);
+});
+
+test("Exec ranking uses only prior closed positive-PF windows", async () => {
+  const { stageGrid, stageProgress } = await import("./stage-tree.ts");
+  const rule = { history: 16, last: 12, minPf: 1.1, lastPf: 1.1 };
+  const grid = stageGrid([0], [0], { base: 0, main: 0, real: 0, exec: 0 });
+  grid.exec.short = [2];
+  const priorityAt = (currentNet: number) => {
+    const rows = Array.from({ length: 6 }, (_, index) => ({
+      index,
+      net: index === 4 ? currentNet : 1,
+    }));
+    const priorities: number[] = [];
+    stageProgress(rows, "BTC:long:cfg", rule, grid, {
+      confirm: 2,
+      include: () => true,
+      visit: (lane) => {
+        if (lane.stage === "exec" && lane.priorities.has(rows[4]!))
+          priorities.push(lane.priorities.get(rows[4]!)!);
+      },
+    });
+    return priorities[0];
+  };
+  const favorable = priorityAt(1);
+  const adverse = priorityAt(-100);
+  assert.equal(favorable, 4);
+  assert.equal(adverse, favorable, "the candidate's own close cannot rank its entry");
 });
 
 test("stage lineage retains unknown positions and resumes once the exact decision window clears", async () => {

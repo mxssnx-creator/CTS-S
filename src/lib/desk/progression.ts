@@ -71,14 +71,48 @@ export function liveStageEvidence(nets: number[], laneKey: string,
   windows: Pick<EvidenceRule, "history" | "last" | "autoPf">, minPf: number, grid = stageGrid(), confirm = EXEC_END_SHORT_N) {
   const rule = { ...windows, autoMargin: STAGE_AUTO_PF_MARGIN, minPf: Math.max(LIVE_EVIDENCE.minPf, minPf),
     lastPf: Math.max(LIVE_EVIDENCE.lastPf, minPf) };
-  const current = { net: 0 };
-  const source = nets.map(net => ({ net })).concat(current);
-  const ready: { key: string; stage: Stage; available: number; required: number; eligible: boolean }[] = [];
+  const current = { net: 0, index: nets.length };
+  const source = nets.map((net, index) => ({ net, index })).concat(current);
+  const ready: { key: string; stage: Stage; available: number; required: number; eligible: boolean; priority: number }[] = [];
+  const pooledExecIndexes = new Set<number>();
   stageProgress(source, laneKey, rule, grid, { confirm, candidate: current, include: row => row === current, visit: lane => {
     const eligible = lane.rows.at(-1) === current;
     if (lane.input.at(-1) !== current) return;
+    if (lane.stage === "exec" && eligible) {
+      for (const row of lane.rows) if (row !== current) pooledExecIndexes.add(row.index);
+    }
     ready.push({ key: lane.key, stage: lane.stage, available: lane.input.length - 1,
-      required: lane.window.long + lane.window.short + lane.window.last, eligible });
+      required: lane.window.long + lane.window.short + lane.window.last, eligible,
+      priority: lane.priorities.get(current) ?? 0 });
   } });
-  return ready;
+  const pooledExecNets = [...pooledExecIndexes].sort((a, b) => a - b).map(index => nets[index]!).filter(Number.isFinite);
+  const pooledPf = pooledExecNets.length ? profitFactorOf(pooledExecNets) : null;
+  return ready.map(row => ({ ...row, pooledPf, pooledSamples: pooledExecNets.length,
+    recentPriority: row.stage === "exec" && row.eligible ? row.priority : 0 }));
+}
+
+export interface PooledExecutionCandidate {
+  pooledPf: number | null;
+  pooledSamples: number;
+  recentPriority?: number;
+  probability?: number | null;
+}
+
+/** Rank eligible execution lanes by their deduplicated closed Exec pool; rotate exact ties. */
+export function rankPooledExecutionCandidates<T extends PooledExecutionCandidate>(candidates: readonly T[], cursor = 0): T[] {
+  if (!candidates.length) return [];
+  const offset = ((Math.floor(cursor) % candidates.length) + candidates.length) % candidates.length;
+  const rotated = [...candidates.slice(offset), ...candidates.slice(0, offset)];
+  const hasPool = (candidate: T) => candidate.pooledSamples > 0 && candidate.pooledPf !== null && !Number.isNaN(candidate.pooledPf);
+  const rank = (candidate: T) => hasPool(candidate) ? candidate.pooledPf! : candidate.recentPriority ?? Number.NEGATIVE_INFINITY;
+  const compareDesc = (a: number, b: number) => a === b ? 0 : a > b ? -1 : 1;
+  return rotated.sort((a, b) => {
+    const aHasPool = hasPool(a);
+    const bHasPool = hasPool(b);
+    if (aHasPool !== bHasPool) return aHasPool ? -1 : 1;
+    return compareDesc(rank(a), rank(b)) ||
+      b.pooledSamples - a.pooledSamples ||
+      compareDesc(a.recentPriority ?? 0, b.recentPriority ?? 0) ||
+      (b.probability ?? 0) - (a.probability ?? 0);
+  });
 }
