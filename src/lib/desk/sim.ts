@@ -1,9 +1,57 @@
 import { isReplayProfileDisabled } from "./replay-profile-policy.ts";
-import { BASE_LONG_NS, checkStageGrid, stageGrid, stageProgress, type Stage, type StageGrid, type StageWindow } from "./stage-tree.ts";
-import { NEW_SIGNALS, PORTABLE_SIGNALS, RANGE_SIGNALS, researchDirection, type Experiment } from "./research-indications.ts";
-import { BASE_SHORT_NS, DEFAULT_MIN_PF, DISABLED_STAGE_LAST, EXEC_END_SHORT_N, evidenceAt, evidencePrefix, REPLAY_EVIDENCE, REPLAY_MAX_STOP_RATE, REPLAY_WARMUP_BARS, type EvidenceRule, type StageLast } from "./evidence.ts";
-import { AXIS_PREVIOUS, BLOCK_COUNTS, BLOCK_WINDOW, coordinateAxis, evaluateBlockCounts } from "./progression.ts";
-import type { ExecReplay, SimFill, SimGate, SimHour, SimLane, SimReport, SimStage, SimStats, Side } from "./types.ts";
+import {
+  BASE_LONG_NS,
+  checkStageGrid,
+  stageGrid,
+  stageProgress,
+  type Stage,
+  type StageGrid,
+  type StageWindow,
+} from "./stage-tree.ts";
+import { DEFAULT_STEP_PF, stepPfFloor, type StepPfRules } from "./step-pf.ts";
+import {
+  autoIndicationCooldownMinutes,
+  autoMaxHoldMinutes,
+  rangePerMinute,
+} from "./runtime-policy.ts";
+import {
+  NEW_SIGNALS,
+  PORTABLE_SIGNALS,
+  RANGE_SIGNALS,
+  researchDirection,
+  type Experiment,
+} from "./research-indications.ts";
+import {
+  BASE_SHORT_NS,
+  DEFAULT_MIN_PF,
+  DISABLED_STAGE_LAST,
+  EXEC_END_SHORT_N,
+  evidenceAt,
+  evidencePrefix,
+  REPLAY_EVIDENCE,
+  REPLAY_MAX_STOP_RATE,
+  REPLAY_WARMUP_BARS,
+  type EvidenceRule,
+  type StageLast,
+} from "./evidence.ts";
+import {
+  AXIS_PREVIOUS,
+  BLOCK_COUNTS,
+  BLOCK_WINDOW,
+  coordinateAxis,
+  evaluateBlockCounts,
+} from "./progression.ts";
+import type {
+  ExecReplay,
+  SimFill,
+  SimGate,
+  SimHour,
+  SimLane,
+  SimReport,
+  SimStage,
+  SimStats,
+  Side,
+} from "./types.ts";
 import {
   AXIS_VOLUME,
   DYN_RATIOS,
@@ -21,7 +69,15 @@ import {
   trailStop,
   type TrailMode,
 } from "./coords.ts";
-import { directionalMovement, efficiencyRatio, macdLines, MTF_MINUTES, parabolicSar, resampleCandles, wilderRsi } from "./indications.ts";
+import {
+  directionalMovement,
+  efficiencyRatio,
+  macdLines,
+  MTF_MINUTES,
+  parabolicSar,
+  resampleCandles,
+  wilderRsi,
+} from "./indications.ts";
 
 export interface Candle {
   t: number;
@@ -43,13 +99,39 @@ interface ReplayRisk {
   tightTpHoldBars?: number;
   tightTpAtr?: number;
   tightTpCostFloor?: boolean;
+  indicationWinPauseMin?: number;
+  indicationLossPauseMin?: number;
+  autoIndicationPause?: boolean;
+  maxHoldMin?: number;
+  holdMin?: number;
+  autoMaxHold?: boolean;
 }
 
-export const POSITION_RANGES = ["Micro", "Minimal", "Short", "LowRange"] as const;
-export type PositionRange = typeof POSITION_RANGES[number];
-interface StepBracket { range: PositionRange; target: number; stop: number; activate: number; gap: number }
+export const POSITION_RANGES = [
+  "Micro",
+  "Minimal",
+  "Short",
+  "LowRange",
+] as const;
+export type PositionRange = (typeof POSITION_RANGES)[number];
+interface StepBracket {
+  range: PositionRange;
+  target: number;
+  stop: number;
+  activate: number;
+  gap: number;
+}
 const PRICE_STEP = 0.001;
-const POSITION_GEOMETRY: Record<PositionRange, readonly { target: number; stop: number; hold: number; activate: number; gap: number }[]> = {
+const POSITION_GEOMETRY: Record<
+  PositionRange,
+  readonly {
+    target: number;
+    stop: number;
+    hold: number;
+    activate: number;
+    gap: number;
+  }[]
+> = {
   Micro: [
     { target: 3, stop: 3, hold: 2, activate: 1, gap: 1 },
     { target: 4, stop: 4, hold: 3, activate: 2, gap: 1 },
@@ -85,6 +167,7 @@ export interface SimInput extends ReplayRisk {
   maker?: number;
   slipOfFees?: number;
   minPf?: number;
+  stepPf?: Partial<StepPfRules>;
   pfOrderRatio?: number;
   volumeRatio?: number;
   dynRatio?: number;
@@ -131,7 +214,24 @@ export interface SimInput extends ReplayRisk {
   tightTpEqualVolume?: boolean;
 }
 
-type TypeId = Experiment | "mom" | "rev" | "brk" | "pull" | "xsec" | "arb" | "sqz" | "rel" | "stretch" | "rsi" | "sar" | "eff" | "retest" | "macd" | "reclaim" | "rsifade";
+type TypeId =
+  | Experiment
+  | "mom"
+  | "rev"
+  | "brk"
+  | "pull"
+  | "xsec"
+  | "arb"
+  | "sqz"
+  | "rel"
+  | "stretch"
+  | "rsi"
+  | "sar"
+  | "eff"
+  | "retest"
+  | "macd"
+  | "reclaim"
+  | "rsifade";
 type SideMode = "both" | "long" | "short";
 type ReplayTrail = TrailMode | "chandelier" | "breakeven";
 
@@ -206,7 +306,49 @@ interface LaneBook {
   entryRejects?: EntryRejects;
 }
 
-type EntryRejects = { invalid: number; stopCost: number; targetCost: number; stopCap: number };
+function laneTpStepPf(
+  lane: LaneBook,
+  beforeBar: number,
+  floor: number,
+  rules: StepPfRules,
+): number {
+  if (!rules.enabled) return floor;
+  const targets: number[] = [];
+  const ratios: number[] = [];
+  for (const trade of lane.trades) {
+    if (
+      trade.exitBar >= beforeBar ||
+      !finite(trade.targetRate) ||
+      trade.targetRate <= 0
+    )
+      continue;
+    targets.push(trade.targetRate * 100);
+    if (finite(trade.stopRate) && trade.stopRate > 0)
+      ratios.push(trade.stopRate / trade.targetRate);
+  }
+  if (!targets.length) return floor;
+  targets.sort((a, b) => a - b);
+  ratios.sort((a, b) => a - b);
+  const middle = Math.floor(targets.length / 2);
+  const tpPercent =
+    targets.length % 2
+      ? targets[middle]!
+      : (targets[middle - 1]! + targets[middle]!) / 2;
+  const ratioMiddle = Math.floor(ratios.length / 2);
+  const slRatio = ratios.length
+    ? ratios.length % 2
+      ? ratios[ratioMiddle]!
+      : (ratios[ratioMiddle - 1]! + ratios[ratioMiddle]!) / 2
+    : undefined;
+  return stepPfFloor(floor, tpPercent, rules, slRatio);
+}
+
+type EntryRejects = {
+  invalid: number;
+  stopCost: number;
+  targetCost: number;
+  stopCap: number;
+};
 
 interface DeskTrade {
   axisPriority?: number;
@@ -234,7 +376,17 @@ const PROFILES = [
   { stopAtr: 1.8, tpAtr: 3.2, hold: 12 },
   { stopAtr: 2.4, tpAtr: 4.6, hold: 18 },
 ];
-const TYPES: TypeId[] = ["mom", "rev", "brk", "pull", "xsec", "arb", "sqz", "rel", "stretch"];
+const TYPES: TypeId[] = [
+  "mom",
+  "rev",
+  "brk",
+  "pull",
+  "xsec",
+  "arb",
+  "sqz",
+  "rel",
+  "stretch",
+];
 const WARMUP = REPLAY_WARMUP_BARS;
 const MIN_PF_LIFT = [0, 0.15, 0.35];
 const LONG_GRID = [8, 16, 24, 32];
@@ -316,7 +468,12 @@ export function precomputePosCounts(nets: number[]): number[] {
       if (b.n < 4) {
         if (sign === "pos") pass += 1;
       } else {
-        const pf = b.loss === 0 ? (b.win > 0 ? Number.POSITIVE_INFINITY : 0) : b.win / b.loss;
+        const pf =
+          b.loss === 0
+            ? b.win > 0
+              ? Number.POSITIVE_INFINITY
+              : 0
+            : b.win / b.loss;
         if (pf > NEUTRAL_PF) pass += 1;
       }
     }
@@ -339,12 +496,21 @@ function ema(closes: number[], period: number): number[] {
   return out;
 }
 
-function atr(high: number[], low: number[], close: number[], period: number): number[] {
+function atr(
+  high: number[],
+  low: number[],
+  close: number[],
+  period: number,
+): number[] {
   const out = new Array<number>(close.length).fill(Number.NaN);
   let a = 0;
   for (let i = 1; i < close.length; i++) {
     const prev = close[i - 1] ?? 0;
-    const tr = Math.max(high[i]! - low[i]!, Math.abs(high[i]! - prev), Math.abs(low[i]! - prev));
+    const tr = Math.max(
+      high[i]! - low[i]!,
+      Math.abs(high[i]! - prev),
+      Math.abs(low[i]! - prev),
+    );
     a = i === 1 ? tr : (a * (period - 1) + tr) / period;
     out[i] = a;
   }
@@ -394,7 +560,11 @@ function finite(n: number | undefined): n is number {
 }
 
 /** Beta of base returns to BTC using only indexes up to and including i. */
-function rollingBeta(baseRet: number[], btcRet: number[], lb: number): number[] {
+function rollingBeta(
+  baseRet: number[],
+  btcRet: number[],
+  lb: number,
+): number[] {
   const out = new Array<number>(baseRet.length).fill(Number.NaN);
   for (let i = lb; i < baseRet.length; i++) {
     let mb = 0;
@@ -460,7 +630,8 @@ export function buildMarket(bases: string[], series: Candle[][]): Market {
       if (finite(a) && finite(px) && px > 0) atrPcts.push(a / px);
     }
     atrPcts.sort((a, b) => a - b);
-    wideAtr[i] = atrPcts.length >= 4 ? atrPcts[atrPcts.length >> 1]! : Number.NaN;
+    wideAtr[i] =
+      atrPcts.length >= 4 ? atrPcts[atrPcts.length >> 1]! : Number.NaN;
     const zero = atrPcts.findIndex((value) => value > 0);
     if (zero !== -1) basketAtr[i] = atrPcts[(zero + atrPcts.length) >> 1]!;
   }
@@ -468,7 +639,9 @@ export function buildMarket(bases: string[], series: Candle[][]): Market {
   const btcRet = ret[8]?.[btc] ?? ret[16]?.[btc] ?? [];
   for (const lb of RET_LBS) {
     const rows = ret[lb] ?? [];
-    beta[lb] = rows.map((seriesRet) => rollingBeta(seriesRet, rows[btc] ?? btcRet, lb));
+    beta[lb] = rows.map((seriesRet) =>
+      rollingBeta(seriesRet, rows[btc] ?? btcRet, lb),
+    );
   }
   const rsi: Record<number, number[][]> = {
     5: close.map((c) => wilderRsi(c, 5)),
@@ -476,9 +649,13 @@ export function buildMarket(bases: string[], series: Candle[][]): Market {
   };
   const sarDir: Record<number, number[][]> = {};
   for (const step of [2, 4]) {
-    sarDir[step] = high.map((row, b) => parabolicSar(row, low[b]!, step / 100, 0.1).dir);
+    sarDir[step] = high.map(
+      (row, b) => parabolicSar(row, low[b]!, step / 100, 0.1).dir,
+    );
   }
-  const er: Record<number, number[][]> = { 10: close.map((c) => efficiencyRatio(c, 10)) };
+  const er: Record<number, number[][]> = {
+    10: close.map((c) => efficiencyRatio(c, 10)),
+  };
   const macd = close.map(() => [] as number[]);
   const macdSig = close.map(() => [] as number[]);
   close.forEach((c, i) => {
@@ -517,8 +694,18 @@ function isPack(type: TypeId): boolean {
   return PACK.includes(type);
 }
 
-function configs(volumeScale: number, dynDefault: number, packOnly = false, research = false,
-  researchPositions = false, autoHold = false, tightTpAtr = 2.2, autoHoldLocal = false, crossProject = false, positionRanges: readonly PositionRange[] = []): Config[] {
+function configs(
+  volumeScale: number,
+  dynDefault: number,
+  packOnly = false,
+  research = false,
+  researchPositions = false,
+  autoHold = false,
+  tightTpAtr = 2.2,
+  autoHoldLocal = false,
+  crossProject = false,
+  positionRanges: readonly PositionRange[] = [],
+): Config[] {
   const trails: { trail: TrailMode; dynRatio: number }[] = [
     { trail: "off", dynRatio: 0 },
     { trail: "fixed", dynRatio: 0 },
@@ -526,14 +713,36 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
   ];
   const out: Config[] = [];
   const ids = new Set<string>();
-  const push = (cfg: Omit<Config, "id" | "volumeRatio" | "param" | "pack"> & { param?: number; pack?: boolean }) => {
-    const trailBit = cfg.trail === "off" ? "" : cfg.trail === "fixed" ? "-fix" :
-      cfg.trail === "dyn" ? `-dyn${cfg.dynRatio}` :
-      cfg.trail === "chandelier" ? `-atr${cfg.dynRatio}` : "-breakeven";
+  const push = (
+    cfg: Omit<Config, "id" | "volumeRatio" | "param" | "pack"> & {
+      param?: number;
+      pack?: boolean;
+    },
+  ) => {
+    const trailBit =
+      cfg.trail === "off"
+        ? ""
+        : cfg.trail === "fixed"
+          ? "-fix"
+          : cfg.trail === "dyn"
+            ? `-dyn${cfg.dynRatio}`
+            : cfg.trail === "chandelier"
+              ? `-atr${cfg.dynRatio}`
+              : "-breakeven";
     const param = cfg.param ?? 0;
     const paramBit =
-      cfg.type === "sar" ? (param >= 100 ? `-flip${param - 100}` : `-af${param}`) : cfg.type === "rsi" ? `-b${param}` : cfg.type === "eff" ? `-e${param}` : "";
-    const stepBit = cfg.stepBracket ? `-${cfg.stepBracket.range.toLowerCase()}-sl${cfg.stepBracket.stop}-tp${cfg.stepBracket.target}` : "";
+      cfg.type === "sar"
+        ? param >= 100
+          ? `-flip${param - 100}`
+          : `-af${param}`
+        : cfg.type === "rsi"
+          ? `-b${param}`
+          : cfg.type === "eff"
+            ? `-e${param}`
+            : "";
+    const stepBit = cfg.stepBracket
+      ? `-${cfg.stepBracket.range.toLowerCase()}-sl${cfg.stepBracket.stop}-tp${cfg.stepBracket.target}`
+      : "";
     const id = `${cfg.type}-L${cfg.lookback}-${cfg.side}-s${cfg.stopAtr}-t${cfg.tpAtr}-h${cfg.hold}${cfg.fixedBracket ? `-pct${cfg.fixedBracket * 100}` : ""}${paramBit}${stepBit}${trailBit}`;
     if (ids.has(id)) return;
     ids.add(id);
@@ -550,7 +759,8 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
       for (const lookback of LOOKBACKS) {
         for (const side of SIDES) {
           for (const profile of PROFILES) {
-            for (const trail of trails) push({ type, lookback, side, ...profile, ...trail });
+            for (const trail of trails)
+              push({ type, lookback, side, ...profile, ...trail });
           }
         }
       }
@@ -570,69 +780,172 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
     }
   }
   if (research && !packOnly) {
-    for (const type of ["reclaim", "rsifade", ...NEW_SIGNALS.filter(type => !PORTABLE_SIGNALS.some(port => port === type))] as const) {
+    for (const type of [
+      "reclaim",
+      "rsifade",
+      ...NEW_SIGNALS.filter(
+        (type) => !PORTABLE_SIGNALS.some((port) => port === type),
+      ),
+    ] as const) {
       for (const lookback of LOOKBACKS) {
         for (const side of ["long", "short"] as const) {
           for (const profile of PROFILES) {
-            for (const trail of trails) push({ type, lookback, side, ...profile, ...trail });
+            for (const trail of trails)
+              push({ type, lookback, side, ...profile, ...trail });
           }
         }
       }
     }
   }
   if (crossProject && !packOnly) {
-    for (const type of PORTABLE_SIGNALS) for (const lookback of LOOKBACKS) for (const side of ["long", "short"] as const) {
-      for (const profile of PROFILES) for (const trail of trails) push({ type, lookback, side, ...profile, ...trail });
-      if (type === "cts-kn-momentum") {
-        for (const hold of [4, 8, 12]) push({ type, lookback, side, hold, stopAtr: 0, tpAtr: 0,
-          fixedBracket: .018, trail: "off", dynRatio: 0 });
-      }
-    }
+    for (const type of PORTABLE_SIGNALS)
+      for (const lookback of LOOKBACKS)
+        for (const side of ["long", "short"] as const) {
+          for (const profile of PROFILES)
+            for (const trail of trails)
+              push({ type, lookback, side, ...profile, ...trail });
+          if (type === "cts-kn-momentum") {
+            for (const hold of [4, 8, 12])
+              push({
+                type,
+                lookback,
+                side,
+                hold,
+                stopAtr: 0,
+                tpAtr: 0,
+                fixedBracket: 0.018,
+                trail: "off",
+                dynRatio: 0,
+              });
+          }
+        }
   }
-  const rangeIndications = new Set<TypeId>(["mom", "brk", "sqz", "rsi", "eff", "sar", "retest",
-    "cts-c-donchian", "cts-ao-reclaim-confirmed"]);
-  if (crossProject) for (const type of PORTABLE_SIGNALS) rangeIndications.add(type);
+  const rangeIndications = new Set<TypeId>([
+    "mom",
+    "brk",
+    "sqz",
+    "rsi",
+    "eff",
+    "sar",
+    "retest",
+    "cts-c-donchian",
+    "cts-ao-reclaim-confirmed",
+  ]);
+  if (crossProject)
+    for (const type of PORTABLE_SIGNALS) rangeIndications.add(type);
   if (research) {
     rangeIndications.add("rev");
     for (const type of NEW_SIGNALS) {
-      if (!PORTABLE_SIGNALS.some(port => port === type) || crossProject) rangeIndications.add(type);
+      if (!PORTABLE_SIGNALS.some((port) => port === type) || crossProject)
+        rangeIndications.add(type);
     }
   }
-  if (!packOnly) for (const range of positionRanges) {
-    for (const type of rangeIndications) {
-      const pack = type === "rsi" || type === "eff" || type === "sar" || type === "retest";
-      const param = type === "rsi" ? 35 : type === "eff" ? 0.3 : type === "sar" ? 4 : 0;
-      const periods = pack ? [type === "rsi" ? 5 : type === "sar" ? 8 : 10] : [8, 16];
-      for (const lookback of periods) for (const side of ["long", "short"] as const) {
-        for (const { hold, target, stop, activate, gap } of POSITION_GEOMETRY[range]) for (const trail of trails) {
-          push({ type, lookback, side, hold, pack, param, stopAtr: 0, tpAtr: 0,
-            stepBracket: { range, target, stop, activate, gap }, ...trail });
-        }
+  if (!packOnly)
+    for (const range of positionRanges) {
+      for (const type of rangeIndications) {
+        const pack =
+          type === "rsi" ||
+          type === "eff" ||
+          type === "sar" ||
+          type === "retest";
+        const param =
+          type === "rsi" ? 35 : type === "eff" ? 0.3 : type === "sar" ? 4 : 0;
+        const periods = pack
+          ? [type === "rsi" ? 5 : type === "sar" ? 8 : 10]
+          : [8, 16];
+        for (const lookback of periods)
+          for (const side of ["long", "short"] as const) {
+            for (const {
+              hold,
+              target,
+              stop,
+              activate,
+              gap,
+            } of POSITION_GEOMETRY[range])
+              for (const trail of trails) {
+                push({
+                  type,
+                  lookback,
+                  side,
+                  hold,
+                  pack,
+                  param,
+                  stopAtr: 0,
+                  tpAtr: 0,
+                  stepBracket: { range, target, stop, activate, gap },
+                  ...trail,
+                });
+              }
+          }
       }
     }
-  }
   if (researchPositions && !packOnly) {
     const sweepTrails: { trail: ReplayTrail; dynRatio: number }[] = [
-      { trail: "off", dynRatio: 0 }, { trail: "fixed", dynRatio: 0 },
-      ...[0.25, 0.4, 0.55].map(dynRatio => ({ trail: "dyn" as const, dynRatio })),
-      { trail: "chandelier", dynRatio: 2.5 }, { trail: "breakeven", dynRatio: 0 },
+      { trail: "off", dynRatio: 0 },
+      { trail: "fixed", dynRatio: 0 },
+      ...[0.25, 0.4, 0.55].map((dynRatio) => ({
+        trail: "dyn" as const,
+        dynRatio,
+      })),
+      { trail: "chandelier", dynRatio: 2.5 },
+      { trail: "breakeven", dynRatio: 0 },
     ];
-    for (const type of ["sqz", "rel", "rev", "channel", "fibonacci", "trend-combo", ...RANGE_SIGNALS] as const) {
-      for (const lookback of LOOKBACKS) for (const side of ["long", "short"] as const) {
-        const hold = lookback === 8 ? 6 : lookback === 16 ? 12 : 18;
-        for (const stopAtr of [1.2, 1.8, 2.4]) for (const tpAtr of [2.2, 3.2, 4.6]) {
-          for (const trailing of sweepTrails) push({ type, lookback, side, hold, stopAtr, tpAtr, ...trailing });
+    for (const type of [
+      "sqz",
+      "rel",
+      "rev",
+      "channel",
+      "fibonacci",
+      "trend-combo",
+      ...RANGE_SIGNALS,
+    ] as const) {
+      for (const lookback of LOOKBACKS)
+        for (const side of ["long", "short"] as const) {
+          const hold = lookback === 8 ? 6 : lookback === 16 ? 12 : 18;
+          for (const stopAtr of [1.2, 1.8, 2.4])
+            for (const tpAtr of [2.2, 3.2, 4.6]) {
+              for (const trailing of sweepTrails)
+                push({
+                  type,
+                  lookback,
+                  side,
+                  hold,
+                  stopAtr,
+                  tpAtr,
+                  ...trailing,
+                });
+            }
         }
-      }
     }
   }
-  const pack: { type: TypeId; lookback: number; stopAtr: number; tpAtr: number; hold: number; param: number }[] = [
+  const pack: {
+    type: TypeId;
+    lookback: number;
+    stopAtr: number;
+    tpAtr: number;
+    hold: number;
+    param: number;
+  }[] = [
     { type: "rsi", lookback: 8, stopAtr: 1.4, tpAtr: 2.2, hold: 4, param: 35 },
     { type: "rsi", lookback: 5, stopAtr: 1.3, tpAtr: 2.0, hold: 4, param: 35 },
     { type: "sar", lookback: 8, stopAtr: 1.6, tpAtr: 2.0, hold: 6, param: 2 },
     { type: "sar", lookback: 8, stopAtr: 1.6, tpAtr: 2.0, hold: 6, param: 4 },
-    { type: "eff", lookback: 10, stopAtr: 1.6, tpAtr: 2.0, hold: 6, param: 0.3 },
-    { type: "retest", lookback: 10, stopAtr: 1.6, tpAtr: 2.2, hold: 8, param: 0 },
+    {
+      type: "eff",
+      lookback: 10,
+      stopAtr: 1.6,
+      tpAtr: 2.0,
+      hold: 6,
+      param: 0.3,
+    },
+    {
+      type: "retest",
+      lookback: 10,
+      stopAtr: 1.6,
+      tpAtr: 2.2,
+      hold: 8,
+      param: 0,
+    },
     { type: "macd", lookback: 16, stopAtr: 1.6, tpAtr: 2.4, hold: 8, param: 0 },
     { type: "sar", lookback: 8, stopAtr: 1.6, tpAtr: 2.2, hold: 6, param: 102 },
     { type: "sar", lookback: 8, stopAtr: 1.6, tpAtr: 2.2, hold: 6, param: 104 },
@@ -647,8 +960,11 @@ function configs(volumeScale: number, dynDefault: number, packOnly = false, rese
   if (autoHold && !packOnly) {
     for (const cfg of out.slice()) {
       // Tight targets are tested at shorter horizons as well as their native hold.
-      const durations = autoHoldLocal ? [Math.max(2, cfg.hold - 2), cfg.hold + 2] :
-        cfg.tpAtr <= tightTpAtr ? [2, 3, 4, 6, 8, 12] : [4, 6, 8, 12, 16, 24];
+      const durations = autoHoldLocal
+        ? [Math.max(2, cfg.hold - 2), cfg.hold + 2]
+        : cfg.tpAtr <= tightTpAtr
+          ? [2, 3, 4, 6, 8, 12]
+          : [4, 6, 8, 12, 16, 24];
       for (const hold of durations) push({ ...cfg, hold });
     }
   }
@@ -671,17 +987,25 @@ interface Sig {
   score: number;
 }
 
-function signalAt(m: Market, cfg: Config, i: number, sharedRanking = false): Sig | null {
+function signalAt(
+  m: Market,
+  cfg: Config,
+  i: number,
+  sharedRanking = false,
+): Sig | null {
   if (i < 2) return null;
   if (cfg.type === "xsec" && m.focus !== undefined && !sharedRanking) {
-    const cache = m.crossSignals ??= new Map();
+    const cache = (m.crossSignals ??= new Map());
     const key = `${cfg.lookback}:${cfg.side}`;
     let source = cache.get(key);
     if (!source) {
       source = new Array<Sig | null | undefined>(m.t.length);
       cache.set(key, source);
     }
-    const candidate = source[i] === undefined ? source[i] = signalAt(m, cfg, i, true) : source[i];
+    const candidate =
+      source[i] === undefined
+        ? (source[i] = signalAt(m, cfg, i, true))
+        : source[i];
     return candidate?.base === m.focus ? candidate : null;
   }
   if (cfg.pack || isPack(cfg.type)) return packAt(m, cfg, i);
@@ -702,7 +1026,16 @@ function signalAt(m: Market, cfg: Config, i: number, sharedRanking = false): Sig
     const ef = m.emaF[b]?.[i - 1];
     const es = m.emaS[b]?.[i - 1];
     const rh = halfs[b]?.[i];
-    if (!finite(r) || !finite(atr) || !finite(px) || !finite(ef) || !finite(es) || !(px > 0) || !(atr > 0)) return null;
+    if (
+      !finite(r) ||
+      !finite(atr) ||
+      !finite(px) ||
+      !finite(ef) ||
+      !finite(es) ||
+      !(px > 0) ||
+      !(atr > 0)
+    )
+      return null;
     const atrPct = atr / px;
     if (!(atrPct > 0)) return null;
     if (finite(med) && atrPct > med * 3) return null;
@@ -711,18 +1044,45 @@ function signalAt(m: Market, cfg: Config, i: number, sharedRanking = false): Sig
     const range = Math.abs(ef - es) / px < 0.6 * atrPct;
     let side: Side | null = null;
     if (experimental) {
-      const needsDmi = cfg.type === "adx-breakout" || cfg.type === "sar-adx-flip";
-      const dmi = needsDmi ? (m.dmi ??= [])[b] ??= directionalMovement(m.high[b]!, m.low[b]!, m.close[b]!) : undefined;
-      const beta = cfg.type === "beta-fade" ? m.beta[lb]?.[b]?.[i - 1] : undefined;
+      const needsDmi =
+        cfg.type === "adx-breakout" || cfg.type === "sar-adx-flip";
+      const dmi = needsDmi
+        ? ((m.dmi ??= [])[b] ??= directionalMovement(
+            m.high[b]!,
+            m.low[b]!,
+            m.close[b]!,
+          ))
+        : undefined;
+      const beta =
+        cfg.type === "beta-fade" ? m.beta[lb]?.[b]?.[i - 1] : undefined;
       const benchmark = cfg.type === "beta-fade" ? rets[m.btc]?.[i] : undefined;
-      side = researchDirection(cfg.type as Experiment, lb, m.close[b]!, m.high[b]!, m.low[b]!, i, atr, ef, es, {
-        adx: dmi?.adx[i - 1], di: dmi?.direction[i - 1], rsi: m.rsi[8]?.[b]?.[i - 1],
-        priorRsi: m.rsi[8]?.[b]?.[i - 2], sar: m.sarDir[2]?.[b]?.[i - 1], priorSar: m.sarDir[2]?.[b]?.[i - 2],
-        residual: finite(beta) && finite(benchmark) ? r - beta * benchmark : undefined,
-      });
+      side = researchDirection(
+        cfg.type as Experiment,
+        lb,
+        m.close[b]!,
+        m.high[b]!,
+        m.low[b]!,
+        i,
+        atr,
+        ef,
+        es,
+        {
+          adx: dmi?.adx[i - 1],
+          di: dmi?.direction[i - 1],
+          rsi: m.rsi[8]?.[b]?.[i - 1],
+          priorRsi: m.rsi[8]?.[b]?.[i - 2],
+          sar: m.sarDir[2]?.[b]?.[i - 1],
+          priorSar: m.sarDir[2]?.[b]?.[i - 2],
+          residual:
+            finite(beta) && finite(benchmark)
+              ? r - beta * benchmark
+              : undefined,
+        },
+      );
     } else if (cfg.type === "mom") {
       const th = Math.max(0.0012, 0.85 * atrPct * Math.sqrt(lb / 8));
-      if (!finite(rh) || Math.sign(r) !== Math.sign(rh) || rh === 0) return null;
+      if (!finite(rh) || Math.sign(r) !== Math.sign(rh) || rh === 0)
+        return null;
       if (r > th && btcRet > -0.012 && up) side = "long";
       else if (r < -th && btcRet < 0.012 && down) side = "short";
     } else if (cfg.type === "rev") {
@@ -744,15 +1104,31 @@ function signalAt(m: Market, cfg: Config, i: number, sharedRanking = false): Sig
       const prev = m.close[b]?.[i - 2];
       const prevEma = m.emaF[b]?.[i - 2];
       if (!finite(prev) || !finite(prevEma) || !finite(rh)) return null;
-      if (up && r > 0 && rh > 0 && prev <= prevEma && px > ef && btcRet > -0.01) side = "long";
-      else if (down && r < 0 && rh < 0 && prev >= prevEma && px < ef && btcRet < 0.01) side = "short";
+      if (up && r > 0 && rh > 0 && prev <= prevEma && px > ef && btcRet > -0.01)
+        side = "long";
+      else if (
+        down &&
+        r < 0 &&
+        rh < 0 &&
+        prev >= prevEma &&
+        px < ef &&
+        btcRet < 0.01
+      )
+        side = "short";
     } else if (cfg.type === "rsifade") {
       const prev = m.rsi[8]?.[b]?.[i - 2];
       const now = m.rsi[8]?.[b]?.[i - 1];
       const band = lb === 8 ? 25 : lb === 16 ? 30 : 35;
-      if (!finite(prev) || !finite(now) || Math.abs(ef - es) > 1.4 * atr) return null;
+      if (!finite(prev) || !finite(now) || Math.abs(ef - es) > 1.4 * atr)
+        return null;
       if (prev <= band && now > band && r < 0 && btcRet > -0.015) side = "long";
-      else if (prev >= 100 - band && now < 100 - band && r > 0 && btcRet < 0.015) side = "short";
+      else if (
+        prev >= 100 - band &&
+        now < 100 - band &&
+        r > 0 &&
+        btcRet < 0.015
+      )
+        side = "short";
     } else if (cfg.type === "arb") {
       const benchmark = rets[m.btc]?.[i];
       if (!finite(benchmark)) return null;
@@ -766,7 +1142,15 @@ function signalAt(m: Market, cfg: Config, i: number, sharedRanking = false): Sig
       const c = m.close[b]?.[i - 1];
       const slow = m.atrSlow[b]?.[i - 1];
       const prevAtr = m.atr[b]?.[i - 3];
-      if (!finite(hi) || !finite(lo) || !finite(c) || !finite(slow) || !finite(prevAtr) || !(slow > 0)) return null;
+      if (
+        !finite(hi) ||
+        !finite(lo) ||
+        !finite(c) ||
+        !finite(slow) ||
+        !finite(prevAtr) ||
+        !(slow > 0)
+      )
+        return null;
       const wasTight = prevAtr < 0.78 * slow;
       const releasing = atr > prevAtr * 1.04;
       if (wasTight && releasing && c > hi && r > 0 && up) side = "long";
@@ -813,13 +1197,16 @@ function signalAt(m: Market, cfg: Config, i: number, sharedRanking = false): Sig
     }
     const atrB = m.atr[m.btc]?.[i - 1];
     const pxB = m.close[m.btc]?.[i - 1];
-    if (!finite(atrB) || !finite(pxB) || !(pxB > 0) || bi < 0 || wi < 0) return null;
+    if (!finite(atrB) || !finite(pxB) || !(pxB > 0) || bi < 0 || wi < 0)
+      return null;
     const atrPct = atrB / pxB;
     if (best - worst < Math.max(0.003, atrPct * 2)) return null;
     const th = Math.max(0.0015, atrPct);
     let pick: Sig | null = null;
-    if (Math.abs(best) >= Math.abs(worst) && best > th) pick = { base: bi, side: "long", score: best / atrPct };
-    else if (worst < -th) pick = { base: wi, side: "short", score: Math.abs(worst) / atrPct };
+    if (Math.abs(best) >= Math.abs(worst) && best > th)
+      pick = { base: bi, side: "long", score: best / atrPct };
+    else if (worst < -th)
+      pick = { base: wi, side: "short", score: Math.abs(worst) / atrPct };
     if (!pick) return null;
     const ef = m.emaF[pick.base]?.[i - 1];
     const es = m.emaS[pick.base]?.[i - 1];
@@ -828,20 +1215,27 @@ function signalAt(m: Market, cfg: Config, i: number, sharedRanking = false): Sig
     if (pick.side === "short" && !(ef < es)) return null;
     if (cfg.side === "long" && pick.side !== "long") return null;
     if (cfg.side === "short" && pick.side !== "short") return null;
-    if ((!sharedRanking && m.focus !== undefined && pick.base !== m.focus) || tooWild(m, pick.base, i)) return null;
+    if (
+      (!sharedRanking && m.focus !== undefined && pick.base !== m.focus) ||
+      tooWild(m, pick.base, i)
+    )
+      return null;
     return pick;
   }
 
   if (m.focus !== undefined) {
     const signal = one(m.focus);
-    return signal && !tooWild(m, m.focus, i) ? { base: m.focus, ...signal } : null;
+    return signal && !tooWild(m, m.focus, i)
+      ? { base: m.focus, ...signal }
+      : null;
   }
 
   let best: Sig | null = null;
   for (let b = 0; b < m.bases.length; b++) {
     const s = one(b);
     if (!s) continue;
-    if (!best || s.score > best.score) best = { base: b, side: s.side, score: s.score };
+    if (!best || s.score > best.score)
+      best = { base: b, side: s.side, score: s.score };
   }
   if (!best || tooWild(m, best.base, i)) return null;
   return best;
@@ -855,12 +1249,24 @@ function packAt(m: Market, cfg: Config, i: number): Sig | null {
   const med = m.basketAtr[i];
   const lb = cfg.lookback;
   let best: Sig | null = null;
-  for (let b = m.focus ?? 0; b < (m.focus === undefined ? m.bases.length : m.focus + 1); b++) {
+  for (
+    let b = m.focus ?? 0;
+    b < (m.focus === undefined ? m.bases.length : m.focus + 1);
+    b++
+  ) {
     const atr = m.atr[b]?.[i - 1];
     const px = m.close[b]?.[i - 1];
     const ef = m.emaF[b]?.[i - 1];
     const es = m.emaS[b]?.[i - 1];
-    if (!finite(atr) || !finite(px) || !finite(ef) || !finite(es) || !(px > 0) || !(atr > 0)) continue;
+    if (
+      !finite(atr) ||
+      !finite(px) ||
+      !finite(ef) ||
+      !finite(es) ||
+      !(px > 0) ||
+      !(atr > 0)
+    )
+      continue;
     const atrPct = atr / px;
     if (finite(med) && atrPct > med * 3) continue;
     const up = ef > es;
@@ -875,7 +1281,8 @@ function packAt(m: Market, cfg: Config, i: number): Sig | null {
       const crossLong = prev <= band && rsi > band;
       const crossShort = prev >= 100 - band && rsi < 100 - band;
       if ((crossLong || (rsi > 55 && rsi >= prev)) && up) side = "long";
-      else if ((crossShort || (rsi < 45 && rsi <= prev)) && down) side = "short";
+      else if ((crossShort || (rsi < 45 && rsi <= prev)) && down)
+        side = "short";
     } else if (cfg.type === "sar") {
       const flip = cfg.param >= 100;
       const step = flip ? cfg.param - 100 : cfg.param;
@@ -909,15 +1316,27 @@ function packAt(m: Market, cfg: Config, i: number): Sig | null {
       const prior = m.close[b]?.[i - 4];
       const low = m.low[b]?.[i - 1];
       const high = m.high[b]?.[i - 1];
-      if (!finite(hi) || !finite(lo) || !finite(prior) || !finite(brokeHi) || !finite(brokeLo) || !finite(low) || !finite(high)) continue;
-      if (prior > brokeHi && low <= hi + 0.35 * atr && px > hi && up) side = "long";
-      else if (prior < brokeLo && high >= lo - 0.35 * atr && px < lo && down) side = "short";
+      if (
+        !finite(hi) ||
+        !finite(lo) ||
+        !finite(prior) ||
+        !finite(brokeHi) ||
+        !finite(brokeLo) ||
+        !finite(low) ||
+        !finite(high)
+      )
+        continue;
+      if (prior > brokeHi && low <= hi + 0.35 * atr && px > hi && up)
+        side = "long";
+      else if (prior < brokeLo && high >= lo - 0.35 * atr && px < lo && down)
+        side = "short";
     } else if (cfg.type === "macd") {
       const now = m.macd[b]?.[i - 1];
       const sig = m.macdSig[b]?.[i - 1];
       const was = m.macd[b]?.[i - 2];
       const prevSig = m.macdSig[b]?.[i - 2];
-      if (!finite(now) || !finite(sig) || !finite(was) || !finite(prevSig)) continue;
+      if (!finite(now) || !finite(sig) || !finite(was) || !finite(prevSig))
+        continue;
       const hist = now - sig;
       const prevHist = was - prevSig;
       if (hist > 0 && hist >= prevHist && up) side = "long";
@@ -945,7 +1364,15 @@ function simulateLane(
   risk: ReplayRisk,
   allow?: (i: number, base: number, side: Side) => boolean,
 ): LaneBook {
-  const result = walkLane(m, cfg, costRate, notional, minDistMult, risk, allow).next();
+  const result = walkLane(
+    m,
+    cfg,
+    costRate,
+    notional,
+    minDistMult,
+    risk,
+    allow,
+  ).next();
   return result.value;
 }
 
@@ -961,10 +1388,17 @@ function* walkLane(
   collectRejects = false,
 ): Generator<LaneBook, LaneBook> {
   const trades: ClosedTrade[] = [];
-  const rejected: EntryRejects | undefined = collectRejects ? { invalid: 0, stopCost: 0, targetCost: 0, stopCap: 0 } : undefined;
-  const cap = (n: number | undefined) => n !== undefined && Number.isInteger(n) && n > 0 ? n : Infinity;
-  const tightHold = !cfg.fixedBracket && !cfg.stepBracket && cfg.tpAtr <= (risk.tightTpAtr ?? 2.2) ? cap(risk.tightTpHoldBars) : Infinity;
-  const hold = Math.min(cfg.hold, cap(risk.maxHoldBars), tightHold);
+  const rejected: EntryRejects | undefined = collectRejects
+    ? { invalid: 0, stopCost: 0, targetCost: 0, stopCap: 0 }
+    : undefined;
+  const cap = (n: number | undefined) =>
+    n !== undefined && Number.isInteger(n) && n > 0 ? n : Infinity;
+  const tightHold =
+    !cfg.fixedBracket &&
+    !cfg.stepBracket &&
+    cfg.tpAtr <= (risk.tightTpAtr ?? 2.2)
+      ? cap(risk.tightTpHoldBars)
+      : Infinity;
   let pos: {
     base: number;
     side: Side;
@@ -978,8 +1412,15 @@ function* walkLane(
     baseDist: number;
   } | null = null;
   const last = m.t.length - 1;
-  const pause = { long: 0, short: 0 };
-  const signalKey = [cfg.type, cfg.lookback, cfg.side, cfg.param, cfg.pack].join(":");
+  const pauseUntilBar = { long: 0, short: 0 };
+  const sideResults: Record<Side, number[]> = { long: [], short: [] };
+  const signalKey = [
+    cfg.type,
+    cfg.lookback,
+    cfg.side,
+    cfg.param,
+    cfg.pack,
+  ].join(":");
   let signals = m.signals.get(signalKey);
   if (!signals) {
     signals = new Array<Sig | null | undefined>(m.t.length);
@@ -987,7 +1428,7 @@ function* walkLane(
   }
   let nextSignal: Int32Array | undefined;
   if (m.focus !== undefined) {
-    const cache = m.nextSignals ??= new Map();
+    const cache = (m.nextSignals ??= new Map());
     nextSignal = cache.get(signalKey);
     if (!nextSignal) {
       // Scan the full symbol tape once per indicator. Every geometry can
@@ -995,7 +1436,7 @@ function* walkLane(
       nextSignal = new Int32Array(m.t.length);
       let nearest = last;
       for (let b = last - 1; b >= WARMUP; b--) {
-        const signal = signals[b] = signalAt(m, cfg, b);
+        const signal = (signals[b] = signalAt(m, cfg, b));
         if (signal) nearest = b;
         nextSignal[b] = nearest;
       }
@@ -1005,7 +1446,12 @@ function* walkLane(
   }
   function updateTrail(current: NonNullable<typeof pos>, bar: number) {
     if (cfg.trail === "off") return;
-    if (cfg.stepBracket && Math.abs(current.peak - current.entry) < current.entry * (cfg.stepBracket.activate * PRICE_STEP + costRate)) return;
+    if (
+      cfg.stepBracket &&
+      Math.abs(current.peak - current.entry) <
+        current.entry * (cfg.stepBracket.activate * PRICE_STEP + costRate)
+    )
+      return;
     let next: number;
     const sign = current.side === "long" ? 1 : -1;
     if (cfg.trail === "chandelier") {
@@ -1016,14 +1462,26 @@ function* walkLane(
       if (sign * (current.peak - current.entry) < current.baseDist) return;
       next = current.entry * (1 + sign * costRate);
     } else {
-      const gap = cfg.stepBracket ? current.entry * (cfg.stepBracket.gap * PRICE_STEP + costRate) : current.baseDist;
-      next = trailStop(current.side, current.entry, current.peak, gap, cfg.trail, cfg.dynRatio);
+      const gap = cfg.stepBracket
+        ? current.entry * (cfg.stepBracket.gap * PRICE_STEP + costRate)
+        : current.baseDist;
+      next = trailStop(
+        current.side,
+        current.entry,
+        current.peak,
+        gap,
+        cfg.trail,
+        cfg.dynRatio,
+      );
     }
     current.stop = tightenStop(current.side, current.stop, next);
   }
   const closeAt = (i: number, price: number, reason: string) => {
     if (!pos) return;
-    const move = pos.side === "long" ? (price - pos.entry) / pos.entry : (pos.entry - price) / pos.entry;
+    const move =
+      pos.side === "long"
+        ? (price - pos.entry) / pos.entry
+        : (pos.entry - price) / pos.entry;
     const net = notional * move - notional * costRate;
     trades.push({
       entryBar: pos.bar,
@@ -1036,23 +1494,50 @@ function* walkLane(
       stopRate: pos.baseDist / pos.entry,
       targetRate: Math.abs(pos.tp - pos.entry) / pos.entry,
     });
-    if (net < 0) pause[pos.side] = i + (risk.blockPauseBars ?? 0) + 1;
+    sideResults[pos.side].push(net);
+    if (sideResults[pos.side].length > 60) sideResults[pos.side].shift();
+    const configuredPause = autoIndicationCooldownMinutes(
+      net >= 0,
+      sideResults[pos.side],
+      risk.indicationWinPauseMin ?? 0,
+      risk.indicationLossPauseMin ?? 0,
+      risk.autoIndicationPause ?? false,
+    );
+    const barMs = Math.max(1, m.t[i]! - (m.t[i - 1] ?? m.t[i]! - 60_000));
+    const cooldownBars =
+      configuredPause > 0
+        ? Math.max(1, Math.ceil((configuredPause * 60_000) / barMs))
+        : 0;
+    const lossPauseBars = net < 0 ? (risk.blockPauseBars ?? 0) : 0;
+    pauseUntilBar[pos.side] = i + 1 + cooldownBars + lossPauseBars;
     pos = null;
   };
   for (let i = WARMUP; i <= last; i++) {
-    if (i === checkpoint) yield summarizeLane(cfg, trades.slice(), rejected && { ...rejected });
+    if (i === checkpoint)
+      yield summarizeLane(cfg, trades.slice(), rejected && { ...rejected });
     if (pos) {
       const open = m.open[pos.base]![i]!;
       const high = m.high[pos.base]![i]!;
       const low = m.low[pos.base]![i]!;
       const hit = barExit(pos.side, open, high, low, pos.stop, pos.tp);
-      if (hit) closeAt(i, hit.price, hit.reason === "stop" && pos.stop !== pos.initialStop ? "trail" : hit.reason);
+      if (hit)
+        closeAt(
+          i,
+          hit.price,
+          hit.reason === "stop" && pos.stop !== pos.initialStop
+            ? "trail"
+            : hit.reason,
+        );
       else {
-        const peak = pos.side === "long" ? Math.max(pos.peak, high) : Math.min(pos.peak, low);
+        const peak =
+          pos.side === "long"
+            ? Math.max(pos.peak, high)
+            : Math.min(pos.peak, low);
         pos.peak = peak;
         updateTrail(pos, i);
         const expired = i - pos.bar + 1 >= pos.hold;
-        if (expired || i === last) closeAt(i, m.close[pos.base]![i]!, expired ? "time" : "mark");
+        if (expired || i === last)
+          closeAt(i, m.close[pos.base]![i]!, expired ? "time" : "mark");
       }
       // The next open is the first entry price available after an intrabar exit.
       continue;
@@ -1072,7 +1557,7 @@ function* walkLane(
       sig = signalAt(m, cfg, i);
       signals[i] = sig;
     }
-    if (!sig || i < pause[sig.side]) continue;
+    if (!sig || i < pauseUntilBar[sig.side]) continue;
     if (allow && !allow(i, sig.base, sig.side)) continue;
     const atr = m.atr[sig.base]?.[i - 1];
     const entry = m.open[sig.base]?.[i];
@@ -1084,14 +1569,35 @@ function* walkLane(
     const scale = risk.distanceScale ?? 1;
     const fixed = cfg.fixedBracket ? cfg.fixedBracket * entry : undefined;
     const steps = cfg.stepBracket;
-    let dist = (steps ? entry * (steps.stop * PRICE_STEP + costRate) : fixed ?? cfg.stopAtr * atr) * scale;
-    let tpDist = (steps ? entry * (steps.target * PRICE_STEP + costRate) : fixed ?? cfg.tpAtr * atr) * scale;
-    if ((!steps && (cfg.pack || (risk.tightTpCostFloor && !cfg.fixedBracket && cfg.tpAtr <= (risk.tightTpAtr ?? 2.2)))) && dist > 0 && (dist < minPx || tpDist < minPx)) {
+    let dist =
+      (steps
+        ? entry * (steps.stop * PRICE_STEP + costRate)
+        : (fixed ?? cfg.stopAtr * atr)) * scale;
+    let tpDist =
+      (steps
+        ? entry * (steps.target * PRICE_STEP + costRate)
+        : (fixed ?? cfg.tpAtr * atr)) * scale;
+    if (
+      !steps &&
+      (cfg.pack ||
+        (risk.tightTpCostFloor &&
+          !cfg.fixedBracket &&
+          cfg.tpAtr <= (risk.tightTpAtr ?? 2.2))) &&
+      dist > 0 &&
+      (dist < minPx || tpDist < minPx)
+    ) {
       const reward = tpDist / dist;
       dist = Math.max(dist, minPx);
-      tpDist = Math.max(minPx * (Number.isFinite(reward) ? reward : 1.4), tpDist);
+      tpDist = Math.max(
+        minPx * (Number.isFinite(reward) ? reward : 1.4),
+        tpDist,
+      );
     }
-    if (tpDist < minPx || dist < minPx || dist > entry * (risk.maxStopRate ?? 0.05)) {
+    if (
+      tpDist < minPx ||
+      dist < minPx ||
+      dist > entry * (risk.maxStopRate ?? 0.05)
+    ) {
       if (rejected) {
         if (dist < minPx) rejected.stopCost++;
         else if (tpDist < minPx) rejected.targetCost++;
@@ -1102,6 +1608,42 @@ function* walkLane(
     const stop = sig.side === "long" ? entry - dist : entry + dist;
     const tp = sig.side === "long" ? entry + tpDist : entry - tpDist;
     if (!(stop > 0) || !(tp > 0)) continue;
+    const baseBars = m.high[sig.base]!;
+    const baseLows = m.low[sig.base]!;
+    const baseCloses = m.close[sig.base]!;
+    const rangeStart = Math.max(0, i - 24);
+    let rangeTotal = 0;
+    let rangeCount = 0;
+    for (let bar = rangeStart; bar < i; bar++) {
+      const close = baseCloses[bar]!;
+      if (close > 0) {
+        rangeTotal += (baseBars[bar]! - baseLows[bar]!) / close;
+        rangeCount++;
+      }
+    }
+    const avgRange = rangeCount ? rangeTotal / rangeCount : 0;
+    const barMs = Math.max(1, m.t[i + 1]! - m.t[i]!);
+    const avgMinuteRange = rangePerMinute(avgRange, barMs / 60_000);
+    const maxHoldMin = Math.max(risk.holdMin ?? 1, risk.maxHoldMin ?? 1440);
+    const configuredHoldMin = risk.autoMaxHold
+      ? autoMaxHoldMinutes(
+          tpDist / entry,
+          avgMinuteRange,
+          costRate,
+          risk.holdMin ?? 1,
+          maxHoldMin,
+        )
+      : maxHoldMin;
+    const settingsHoldBars = Math.max(
+      1,
+      Math.ceil((configuredHoldMin * 60_000) / barMs),
+    );
+    const hold = Math.min(
+      cfg.hold,
+      cap(risk.maxHoldBars),
+      tightHold,
+      settingsHoldBars,
+    );
     pos = {
       base: sig.base,
       side: sig.side,
@@ -1114,7 +1656,14 @@ function* walkLane(
       peak: sig.side === "long" ? m.high[sig.base]![i]! : m.low[sig.base]![i]!,
       baseDist: dist,
     };
-    const hit = barExit(sig.side, entry, m.high[sig.base]![i]!, m.low[sig.base]![i]!, stop, tp);
+    const hit = barExit(
+      sig.side,
+      entry,
+      m.high[sig.base]![i]!,
+      m.low[sig.base]![i]!,
+      stop,
+      tp,
+    );
     if (hit) closeAt(i, hit.price, hit.reason);
     else if (hold === 1) closeAt(i, m.close[pos.base]![i]!, "time");
     else updateTrail(pos, i);
@@ -1122,15 +1671,29 @@ function* walkLane(
   return summarizeLane(cfg, trades, rejected);
 }
 
-function summarizeLane(cfg: Config, trades: ClosedTrade[], entryRejects?: EntryRejects): LaneBook {
+function summarizeLane(
+  cfg: Config,
+  trades: ClosedTrade[],
+  entryRejects?: EntryRejects,
+): LaneBook {
   const exitBars = trades.map((t) => t.exitBar);
   const prefixWin = [0];
   const prefixLoss = [0];
   for (const t of trades) {
     prefixWin.push(prefixWin[prefixWin.length - 1]! + (t.net > 0 ? t.net : 0));
-    prefixLoss.push(prefixLoss[prefixLoss.length - 1]! + (t.net < 0 ? -t.net : 0));
+    prefixLoss.push(
+      prefixLoss[prefixLoss.length - 1]! + (t.net < 0 ? -t.net : 0),
+    );
   }
-  return { cfg, trades, exitBars, prefixWin, prefixLoss, posCounts: precomputePosCounts(trades.map((t) => t.net)), entryRejects };
+  return {
+    cfg,
+    trades,
+    exitBars,
+    prefixWin,
+    prefixLoss,
+    posCounts: precomputePosCounts(trades.map((t) => t.net)),
+    entryRejects,
+  };
 }
 
 interface ExecProjection {
@@ -1144,13 +1707,26 @@ interface ExecProjection {
   execThin: number;
 }
 
-export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, rule: EvidenceRule, quorum: number,
-  from: number, directional: boolean, confirmN = 0, last = DISABLED_STAGE_LAST,
-  grid = stageGrid([rule.short ?? rule.last], [rule.history], last), relation = "", permitted?: ReadonlySet<string>, auditWindows = false) {
-  const blockHistory = directional && lane.trades.some(row => row.side !== lane.trades[0]?.side) ? {
-    long: lane.trades.filter(trade => trade.side === "long"),
-    short: lane.trades.filter(trade => trade.side === "short"),
-  } : null;
+export function replayExecStage(
+  lane: Pick<LaneBook, "trades" | "posCounts">,
+  rule: EvidenceRule,
+  quorum: number,
+  from: number,
+  directional: boolean,
+  confirmN = 0,
+  last = DISABLED_STAGE_LAST,
+  grid = stageGrid([rule.short ?? rule.last], [rule.history], last),
+  relation = "",
+  permitted?: ReadonlySet<string>,
+  auditWindows = false,
+) {
+  const blockHistory =
+    directional && lane.trades.some((row) => row.side !== lane.trades[0]?.side)
+      ? {
+          long: lane.trades.filter((trade) => trade.side === "long"),
+          short: lane.trades.filter((trade) => trade.side === "short"),
+        }
+      : null;
   const incoming = new Set<ClosedTrade>();
   const passed = new Set<ClosedTrade>();
   const owners = new Map<ClosedTrade, string>();
@@ -1166,96 +1742,210 @@ export function replayExecStage(lane: Pick<LaneBook, "trades" | "posCounts">, ru
   const reached = { ...evaluated };
   const shortages = { ...evaluated };
   const passedByStage = { base, main, real, exec: passed };
-  const ranking = permitted ? new Map([...permitted].map((key, rank) => [key, rank])) : null;
-  const windows = new Map<string, { stage: Stage; window: StageWindow; evaluated: number;
-    reached: number; thin: number; inputs: number; rows: Set<ClosedTrade> }>();
+  const ranking = permitted
+    ? new Map([...permitted].map((key, rank) => [key, rank]))
+    : null;
+  const windows = new Map<
+    string,
+    {
+      stage: Stage;
+      window: StageWindow;
+      evaluated: number;
+      reached: number;
+      thin: number;
+      inputs: number;
+      rows: Set<ClosedTrade>;
+    }
+  >();
   const inRange = (row: ClosedTrade) => row.entryBar >= from;
   // Sibling Exec windows read the same Real input. Keep only the most recent
   // parent's forward slice, since its windows are visited consecutively.
   let realInput: readonly ClosedTrade[] | undefined;
   let inputs: ClosedTrade[] = [];
-  for (const rows of blockHistory ? Object.values(blockHistory) : [lane.trades]) {
+  for (const rows of blockHistory
+    ? Object.values(blockHistory)
+    : [lane.trades]) {
     const stream = rows.at(-1)?.reason === "mark" ? rows.slice(0, -1) : rows;
-    const counts = blockHistory ? precomputePosCounts(stream.map(row => row.net)) : lane.posCounts;
+    const counts = blockHistory
+      ? precomputePosCounts(stream.map((row) => row.net))
+      : lane.posCounts;
     if (!stream.length) continue;
-    const progress = stageProgress(stream, JSON.stringify([relation, stream[0]!.side]), rule, grid, {
-      allowAfterBase: quorum > 0 ? i => (counts[i] ?? 0) >= quorum : undefined, include: inRange, confirm: confirmN,
-      inspectEnd: confirmN ? (key, row, outcome) => {
-        if (permitted && !permitted.has(key)) return;
-        endCandidates.add(row);
-        if (outcome === "below-pf") endRejected.add(row);
-      } : undefined,
-      inspect: auditWindows ? (stage, window, rows, reachedCount, thin, inputCount) => {
-        const key = `${stage}:${window.long}:${window.short}:${window.last}`;
-        let audit = windows.get(key);
-        if (!audit) {
-          audit = { stage, window, evaluated: 0, reached: 0, thin: 0, inputs: 0, rows: new Set() };
-          windows.set(key, audit);
-        }
-        audit.evaluated++;
-        audit.reached += reachedCount;
-        audit.thin += thin;
-        audit.inputs += inputCount;
-        for (const row of rows) if (inRange(row)) audit.rows.add(row);
-      } : undefined,
-      visit: child => {
-        if (child.stage !== "exec") {
-          for (const row of child.rows) if (inRange(row)) passedByStage[child.stage].add(row);
-          return;
-        }
-        if (child.input !== realInput) {
-          realInput = child.input;
-          inputs = child.input.filter(inRange);
-        }
-        if (!inputs.length) return;
-        const exec = child.rows.filter(inRange);
-        projections.push({ key: child.key, realKey: child.parentKey, window: child.window, side: stream[0]!.side,
-          real: inputs, exec, allExec: child.rows, execThin: child.pending.length });
-        if (permitted && !permitted.has(child.key)) return;
-        for (const row of inputs) incoming.add(row);
-        for (const row of exec) {
-          passed.add(row);
-          const prior = owners.get(row);
-          if (!prior || (ranking && ranking.get(child.key)! < ranking.get(prior)!)) owners.set(row, child.key);
-        }
-        for (const row of child.pending) pending.add(row);
-        for (const row of child.rejected) rejected.add(row);
+    const progress = stageProgress(
+      stream,
+      JSON.stringify([relation, stream[0]!.side]),
+      rule,
+      grid,
+      {
+        allowAfterBase:
+          quorum > 0 ? (i) => (counts[i] ?? 0) >= quorum : undefined,
+        include: inRange,
+        confirm: confirmN,
+        inspectEnd: confirmN
+          ? (key, row, outcome) => {
+              if (permitted && !permitted.has(key)) return;
+              endCandidates.add(row);
+              if (outcome === "below-pf") endRejected.add(row);
+            }
+          : undefined,
+        inspect: auditWindows
+          ? (stage, window, rows, reachedCount, thin, inputCount) => {
+              const key = `${stage}:${window.long}:${window.short}:${window.last}`;
+              let audit = windows.get(key);
+              if (!audit) {
+                audit = {
+                  stage,
+                  window,
+                  evaluated: 0,
+                  reached: 0,
+                  thin: 0,
+                  inputs: 0,
+                  rows: new Set(),
+                };
+                windows.set(key, audit);
+              }
+              audit.evaluated++;
+              audit.reached += reachedCount;
+              audit.thin += thin;
+              audit.inputs += inputCount;
+              for (const row of rows) if (inRange(row)) audit.rows.add(row);
+            }
+          : undefined,
+        visit: (child) => {
+          if (child.stage !== "exec") {
+            for (const row of child.rows)
+              if (inRange(row)) passedByStage[child.stage].add(row);
+            return;
+          }
+          if (child.input !== realInput) {
+            realInput = child.input;
+            inputs = child.input.filter(inRange);
+          }
+          if (!inputs.length) return;
+          const exec = child.rows.filter(inRange);
+          projections.push({
+            key: child.key,
+            realKey: child.parentKey,
+            window: child.window,
+            side: stream[0]!.side,
+            real: inputs,
+            exec,
+            allExec: child.rows,
+            execThin: child.pending.length,
+          });
+          if (permitted && !permitted.has(child.key)) return;
+          for (const row of inputs) incoming.add(row);
+          for (const row of exec) {
+            passed.add(row);
+            const prior = owners.get(row);
+            if (
+              !prior ||
+              (ranking && ranking.get(child.key)! < ranking.get(prior)!)
+            )
+              owners.set(row, child.key);
+          }
+          for (const row of child.pending) pending.add(row);
+          for (const row of child.rejected) rejected.add(row);
+        },
       },
-    });
+    );
     for (const stage of ["base", "main", "real", "exec"] as const) {
       evaluated[stage] += progress.evaluated[stage];
       reached[stage] += progress.reached[stage];
       shortages[stage] += progress.insufficient[stage];
     }
   }
-  const belowPf = [...rejected].filter(row => !passed.has(row)).length;
-  const insufficient = [...pending].filter(row => !passed.has(row) && !rejected.has(row)).length;
-  const chronological = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
+  const belowPf = [...rejected].filter((row) => !passed.has(row)).length;
+  const insufficient = [...pending].filter(
+    (row) => !passed.has(row) && !rejected.has(row),
+  ).length;
+  const chronological = (a: ClosedTrade, b: ClosedTrade) =>
+    a.exitBar - b.exitBar || a.entryBar - b.entryBar;
   const stageCounts = { base: base.size, main: main.size, real: real.size };
-  const endBelowPf = [...endRejected].filter(row => !passed.has(row)).length;
-  const end = confirmN ? { short: confirmN, candidates: endCandidates.size, belowPf: endBelowPf,
-    insufficient: endCandidates.size - passed.size - endBelowPf } : undefined;
-  return { end, incoming: [...incoming].sort(chronological), passed: [...passed].sort(chronological),
-    insufficient, belowPf, stageCounts, projections, owners, evaluated, reached, shortages, stageRows: passedByStage, windows: [...windows.values()] };
+  const endBelowPf = [...endRejected].filter((row) => !passed.has(row)).length;
+  const end = confirmN
+    ? {
+        short: confirmN,
+        candidates: endCandidates.size,
+        belowPf: endBelowPf,
+        insufficient: endCandidates.size - passed.size - endBelowPf,
+      }
+    : undefined;
+  return {
+    end,
+    incoming: [...incoming].sort(chronological),
+    passed: [...passed].sort(chronological),
+    insufficient,
+    belowPf,
+    stageCounts,
+    projections,
+    owners,
+    evaluated,
+    reached,
+    shortages,
+    stageRows: passedByStage,
+    windows: [...windows.values()],
+  };
 }
 
-function blockProgress(projections: ExecProjection[], floor: number, volumeRatio: number, pfRatio: number,
-  from: number, details: boolean, pauseBars = 0) {
-  const counts = BLOCK_COUNTS.map(count => ({ count, qualified: 0, insufficient: 0, belowPf: 0, paused: 0, modeledClosed: 0 }));
+function blockProgress(
+  projections: ExecProjection[],
+  floor: number,
+  volumeRatio: number,
+  pfRatio: number,
+  from: number,
+  details: boolean,
+  pauseBars = 0,
+) {
+  const counts = BLOCK_COUNTS.map((count) => ({
+    count,
+    qualified: 0,
+    insufficient: 0,
+    belowPf: 0,
+    paused: 0,
+    modeledClosed: 0,
+  }));
   const idle = new Set<number>();
-  const relations = new Map<string, { market: number; side: Side; rows: ReturnType<typeof evaluateBlockCounts> }>();
+  const relations = new Map<
+    string,
+    { market: number; side: Side; rows: ReturnType<typeof evaluateBlockCounts> }
+  >();
   for (const standard of projections) {
-    const books = new Map<number, { parent: number[]; own: Map<number, number[]>; pausedUntil: Map<number, number> }>();
+    const books = new Map<
+      number,
+      {
+        parent: number[];
+        own: Map<number, number[]>;
+        pausedUntil: Map<number, number>;
+      }
+    >();
     for (const row of standard.allExec) {
       let book = books.get(row.base);
       if (!book) {
         book = { parent: [], own: new Map(), pausedUntil: new Map() };
         books.set(row.base, book);
       }
-      const paused = new Set(BLOCK_COUNTS.filter(n => (book.pausedUntil.get(n) ?? -1) >= row.entryBar));
+      const paused = new Set(
+        BLOCK_COUNTS.filter(
+          (n) => (book.pausedUntil.get(n) ?? -1) >= row.entryBar,
+        ),
+      );
       const relation = JSON.stringify([standard.key, row.base, row.side]);
-      const results = evaluateBlockCounts(relation, book.parent, book.own, idle, paused, floor, volumeRatio, pfRatio);
-      if (details && row.entryBar >= from) relations.set(relation, { market: row.base, side: row.side, rows: results });
+      const results = evaluateBlockCounts(
+        relation,
+        book.parent,
+        book.own,
+        idle,
+        paused,
+        floor,
+        volumeRatio,
+        pfRatio,
+      );
+      if (details && row.entryBar >= from)
+        relations.set(relation, {
+          market: row.base,
+          side: row.side,
+          rows: results,
+        });
       for (const result of results) {
         const summary = counts[result.count - 1]!;
         if (row.entryBar >= from) {
@@ -1272,7 +1962,8 @@ function blockProgress(projections: ExecProjection[], floor: number, volumeRatio
         if (outcomes.length > BLOCK_WINDOW) outcomes.shift();
         book.own.set(result.count, outcomes);
         if (row.entryBar >= from) summary.modeledClosed++;
-        if (row.net < 0 && pauseBars) book.pausedUntil.set(result.count, row.exitBar + pauseBars);
+        if (row.net < 0 && pauseBars)
+          book.pausedUntil.set(result.count, row.exitBar + pauseBars);
       }
       if (row.reason === "mark") continue;
       book.parent.push(row.net);
@@ -1306,11 +1997,26 @@ function passesGate(
   const shortStart = lastStart - shortN;
   const longStart = shortStart - longN;
   if (longStart < 0) return false;
-  const longPf = pfBetween(lane.prefixWin, lane.prefixLoss, longStart, shortStart);
-  const shortPf = pfBetween(lane.prefixWin, lane.prefixLoss, shortStart, lastStart);
+  const longPf = pfBetween(
+    lane.prefixWin,
+    lane.prefixLoss,
+    longStart,
+    shortStart,
+  );
+  const shortPf = pfBetween(
+    lane.prefixWin,
+    lane.prefixLoss,
+    shortStart,
+    lastStart,
+  );
   const lastPf = pfBetween(lane.prefixWin, lane.prefixLoss, lastStart, count);
   if (longPf === null || shortPf === null || lastPf === null) return false;
-  if (!clearsNeutral(longPf, minPf) || !clearsNeutral(shortPf, minPf) || !clearsNeutral(lastPf, lastFloor(minPf))) return false;
+  if (
+    !clearsNeutral(longPf, minPf) ||
+    !clearsNeutral(shortPf, minPf) ||
+    !clearsNeutral(lastPf, lastFloor(minPf))
+  )
+    return false;
   return (lane.posCounts[count] ?? 0) >= posNeed;
 }
 
@@ -1330,7 +2036,8 @@ function gatedRows(
     if (t.exitBar >= to) break;
     if (t.entryBar < from) continue;
     const count = countClosedBefore(lane.exitBars, t.entryBar);
-    if (!passesGate(lane, count, longN, shortN, lastN, minPf, posNeed)) continue;
+    if (!passesGate(lane, count, longN, shortN, lastN, minPf, posNeed))
+      continue;
     out.push(scale === 1 ? t : { ...t, net: t.net * scale });
   }
   return out;
@@ -1395,7 +2102,13 @@ function rawOf(
   preEnd: number,
   equity0: number,
   minPf0: number,
-  opts?: { sliceNeed?: number; recentMin?: number; recentFloor?: number; hourNeed?: number; fromBar?: number },
+  opts?: {
+    sliceNeed?: number;
+    recentMin?: number;
+    recentFloor?: number;
+    hourNeed?: number;
+    fromBar?: number;
+  },
 ): RawSlice {
   const sliceNeed = opts?.sliceNeed ?? 8;
   const recentMin = opts?.recentMin ?? sliceNeed;
@@ -1427,12 +2140,24 @@ function rawOf(
   const valEdge = Math.max(lastFloor(minPf0), 1.1);
   let fail: RawSlice["fail"] = null;
   const loPf = Math.min(fitS.pf, valS.pf);
-  if (fitS.trades < sliceNeed || valS.trades < sliceNeed || recentS.trades < recentMin) fail = "thin";
-  else if (recentS.net <= 0 || !clearsNeutral(recentS.pf, recentEdge)) fail = "recent";
+  if (
+    fitS.trades < sliceNeed ||
+    valS.trades < sliceNeed ||
+    recentS.trades < recentMin
+  )
+    fail = "thin";
+  else if (recentS.net <= 0 || !clearsNeutral(recentS.pf, recentEdge))
+    fail = "recent";
   else if (valS.net <= 0 || !clearsNeutral(valS.pf, valEdge)) fail = "pnl";
   else if (!clearsNeutral(fitS.pf, NEUTRAL_PF + 0.02)) fail = "pnl";
-  else if (Number.isFinite(fitS.pf) && fitS.pf >= 2.5 && fitS.pf > recentS.pf * 2.2) fail = "spike";
-  else if (valS.hours < hourNeed || valS.winHours / valS.hours < 0.5) fail = "hours";
+  else if (
+    Number.isFinite(fitS.pf) &&
+    fitS.pf >= 2.5 &&
+    fitS.pf > recentS.pf * 2.2
+  )
+    fail = "spike";
+  else if (valS.hours < hourNeed || valS.winHours / valS.hours < 0.5)
+    fail = "hours";
   const row: RawSlice = {
     fit,
     val,
@@ -1469,7 +2194,8 @@ function gateAlive(
   const back = Math.min(2, Math.max(0, lastN - 1));
   for (let k = 0; k <= back; k++) {
     if (count - k < longN + shortN + lastN) break;
-    if (passesGate(lane, count - k, longN, shortN, lastN, minPf, posNeed)) return true;
+    if (passesGate(lane, count - k, longN, shortN, lastN, minPf, posNeed))
+      return true;
   }
   return false;
 }
@@ -1486,7 +2212,13 @@ function bestGate(
   shortN: number,
   lastN: number,
   posNeed: number,
-  opts?: { sliceNeed?: number; recentMin?: number; recentFloor?: number; hourNeed?: number; fromBar?: number },
+  opts?: {
+    sliceNeed?: number;
+    recentMin?: number;
+    recentFloor?: number;
+    hourNeed?: number;
+    fromBar?: number;
+  },
   closedAtBoundary = countClosedBefore(lane.exitBars, preEnd),
 ): GatePick | null {
   const raw = rawOf(lane, fitEnd, preEnd, equity0, minPf0, opts);
@@ -1494,13 +2226,31 @@ function bestGate(
   let best: GatePick | null = null;
   const mins = MIN_PF_LIFT.map((lift) => Math.min(2.5, minPf0 + lift));
   for (const minPf of mins) {
-    if (!gateAlive(lane, closedAtBoundary, longN, shortN, lastN, minPf, posNeed)) continue;
-    const gatedVal = gatedRows(lane, fitEnd, preEnd, longN, shortN, lastN, minPf, posNeed, 1);
+    if (
+      !gateAlive(lane, closedAtBoundary, longN, shortN, lastN, minPf, posNeed)
+    )
+      continue;
+    const gatedVal = gatedRows(
+      lane,
+      fitEnd,
+      preEnd,
+      longN,
+      shortN,
+      lastN,
+      minPf,
+      posNeed,
+      1,
+    );
     const gatedS = statsOf(gatedVal, equity0);
     const held = Math.min(raw.valPf, raw.recentPf, gatedS.pf);
     const bar = Math.max(minPf0, 1.25);
     const gatedMin = Math.max(2, Math.min(4, opts?.recentMin ?? 4));
-    if (gatedS.trades < gatedMin || gatedS.net <= 0 || !clearsNeutral(held, bar)) continue;
+    if (
+      gatedS.trades < gatedMin ||
+      gatedS.net <= 0 ||
+      !clearsNeutral(held, bar)
+    )
+      continue;
     const scored = Math.min(held, 1.8);
     let score = pfOrderScore(scored, gatedS.trades, ratio) + raw.hour * 0.2;
     if (held > 2.2) score -= 1.2;
@@ -1550,7 +2300,10 @@ function stageMarks(
     const lastStart = count - lastN;
     const shortStart = lastStart - shortN;
     const longStart = shortStart - longN;
-    const longPf = longStart >= 0 ? pfBetween(lane.prefixWin, lane.prefixLoss, longStart, shortStart) : null;
+    const longPf =
+      longStart >= 0
+        ? pfBetween(lane.prefixWin, lane.prefixLoss, longStart, shortStart)
+        : null;
     const pos = lane.posCounts[count] ?? 0;
     stages.push({
       ts: times[i] ?? 0,
@@ -1581,7 +2334,11 @@ function fmtPf(pf: number): string {
   return pf.toFixed(2);
 }
 
-function statsOf(trades: { net: number; hour: number }[], equity0: number, exact = false): SimStats {
+function statsOf(
+  trades: { net: number; hour: number }[],
+  equity0: number,
+  exact = false,
+): SimStats {
   let wins = 0;
   let losses = 0;
   let net = 0;
@@ -1607,7 +2364,8 @@ function statsOf(trades: { net: number; hour: number }[], equity0: number, exact
   }
   let winHours = 0;
   for (const v of byHour.values()) if (v > 0) winHours += 1;
-  const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? Infinity : NaN;
+  const pf =
+    grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? Infinity : NaN;
   return {
     trades: trades.length,
     wins,
@@ -1620,9 +2378,14 @@ function statsOf(trades: { net: number; hour: number }[], equity0: number, exact
   };
 }
 
-function auditRows(windows: ReturnType<typeof replayExecStage>["windows"], equity0: number) {
+function auditRows(
+  windows: ReturnType<typeof replayExecStage>["windows"],
+  equity0: number,
+) {
   return windows.map(({ rows, ...window }) => {
-    const closes = [...rows].sort((a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar);
+    const closes = [...rows].sort(
+      (a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar,
+    );
     const stats = statsOf(closes, equity0, true);
     let gains = 0;
     let losses = 0;
@@ -1634,10 +2397,18 @@ function auditRows(windows: ReturnType<typeof replayExecStage>["windows"], equit
   });
 }
 
-function stageStats(rows: ReturnType<typeof replayExecStage>["stageRows"], equity0: number) {
-  const closeOrder = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
-  return { base: statsOf([...rows.base].sort(closeOrder), equity0), main: statsOf([...rows.main].sort(closeOrder), equity0),
-    real: statsOf([...rows.real].sort(closeOrder), equity0), exec: statsOf([...rows.exec].sort(closeOrder), equity0) };
+function stageStats(
+  rows: ReturnType<typeof replayExecStage>["stageRows"],
+  equity0: number,
+) {
+  const closeOrder = (a: ClosedTrade, b: ClosedTrade) =>
+    a.exitBar - b.exitBar || a.entryBar - b.entryBar;
+  return {
+    base: statsOf([...rows.base].sort(closeOrder), equity0),
+    main: statsOf([...rows.main].sort(closeOrder), equity0),
+    real: statsOf([...rows.real].sort(closeOrder), equity0),
+    exec: statsOf([...rows.exec].sort(closeOrder), equity0),
+  };
 }
 
 function hourRows(trades: { net: number; hour: number }[]): SimHour[] {
@@ -1653,7 +2424,13 @@ function hourRows(trades: { net: number; hour: number }[]): SimHour[] {
     .map(([hour, v]) => ({ hour, net: round2(v.net), trades: v.trades }));
 }
 
-function equityCurve(trades: DeskTrade[], times: number[], fromTs: number, toTs: number, equity0: number): { t: number; e: number }[] {
+function equityCurve(
+  trades: DeskTrade[],
+  times: number[],
+  fromTs: number,
+  toTs: number,
+  equity0: number,
+): { t: number; e: number }[] {
   const pts: { t: number; e: number }[] = [{ t: fromTs, e: equity0 }];
   let eq = equity0;
   for (const t of trades) {
@@ -1673,7 +2450,10 @@ function daysBetween(a: number, b: number): string {
   return ((b - a) / 86_400_000).toFixed(1);
 }
 
-function alignSeries(bases: string[], series: Candle[][]): { bases: string[]; series: Candle[][] } | null {
+function alignSeries(
+  bases: string[],
+  series: Candle[][],
+): { bases: string[]; series: Candle[][] } | null {
   if (bases.length !== series.length || bases.length < 2) return null;
   const maps = series.map((rows) => new Map(rows.map((bar) => [bar.t, bar])));
   let times = [...maps[0]!.keys()];
@@ -1762,8 +2542,12 @@ function trendDir(m: Market, b: number, i: number): number {
   return 0;
 }
 
-function projectBases(want: string[], tape: { bases: string[]; series: Candle[][] } | undefined): Candle[][] | null {
-  if (!tape || tape.bases.length !== tape.series.length || !tape.series.length) return null;
+function projectBases(
+  want: string[],
+  tape: { bases: string[]; series: Candle[][] } | undefined,
+): Candle[][] | null {
+  if (!tape || tape.bases.length !== tape.series.length || !tape.series.length)
+    return null;
   const ix = new Map(tape.bases.map((base, i) => [base, i]));
   const out: Candle[][] = [];
   for (const base of want) {
@@ -1783,7 +2567,9 @@ function projectBases(want: string[], tape: { bases: string[]; series: Candle[][
  */
 function* scanMtfPack(input: MtfInput): Generator<void, MtfPack> {
   const intervalMin = input.intervalMin;
-  const frames = MTF_MINUTES.filter((frame) => frame >= intervalMin && frame % intervalMin === 0);
+  const frames = MTF_MINUTES.filter(
+    (frame) => frame >= intervalMin && frame % intervalMin === 0,
+  );
   const taker = input.taker ?? 0.00055;
   const maker = input.maker ?? taker;
   const costRate = positionCostRate(taker, maker, input.slipOfFees ?? 0.2);
@@ -1805,14 +2591,29 @@ function* scanMtfPack(input: MtfInput): Generator<void, MtfPack> {
   }[] = [];
 
   {
-    const longByMin = new Map((input.longFrames ?? []).map((row) => [row.intervalMin, row]));
-    const built: { frame: number; m: Market; dirs: Int8Array[]; slow: boolean }[] = [];
+    const longByMin = new Map(
+      (input.longFrames ?? []).map((row) => [row.intervalMin, row]),
+    );
+    const built: {
+      frame: number;
+      m: Market;
+      dirs: Int8Array[];
+      slow: boolean;
+    }[] = [];
     for (const frame of frames) {
-      const slow = frame >= 15 ? projectBases(input.bases, longByMin.get(frame)) : null;
-      const source = slow ?? input.series.map((rows) => resampleCandles(rows, intervalMin, frame));
-      const series = input.forwardToTs === undefined
-        ? source
-        : source.map((rows) => rows.filter((bar) => bar.t + frame * 60_000 <= input.forwardToTs!));
+      const slow =
+        frame >= 15 ? projectBases(input.bases, longByMin.get(frame)) : null;
+      const source =
+        slow ??
+        input.series.map((rows) => resampleCandles(rows, intervalMin, frame));
+      const series =
+        input.forwardToTs === undefined
+          ? source
+          : source.map((rows) =>
+              rows.filter(
+                (bar) => bar.t + frame * 60_000 <= input.forwardToTs!,
+              ),
+            );
       const aligned = alignSeries(input.bases, series);
       if (!aligned || aligned.bases.join("|") !== input.bases.join("|")) {
         lines.push(`${frame}m skipped, tape too short`);
@@ -1828,7 +2629,8 @@ function* scanMtfPack(input: MtfInput): Generator<void, MtfPack> {
       yield;
     }
     const byFrame = new Map(built.map((row) => [row.frame, row]));
-    const need = (frame: number): number[] => (frame === 1 ? [5, 15] : frame === 5 ? [15] : frame === 15 ? [30] : []);
+    const need = (frame: number): number[] =>
+      frame === 1 ? [5, 15] : frame === 5 ? [15] : frame === 15 ? [30] : [];
 
     let shortPreMs = 0;
     let shortFwdFrom = 0;
@@ -1841,7 +2643,9 @@ function* scanMtfPack(input: MtfInput): Generator<void, MtfPack> {
         continue;
       }
       if (frame >= 15 && !book.slow) {
-        lines.push(`${frame}m skipped, needs a pre-history three times the 1-minute range`);
+        lines.push(
+          `${frame}m skipped, needs a pre-history three times the 1-minute range`,
+        );
         continue;
       }
       let fromBar = WARMUP;
@@ -1849,30 +2653,52 @@ function* scanMtfPack(input: MtfInput): Generator<void, MtfPack> {
       let fitEnd = 0;
       if (frame >= 15) {
         if (!(shortPreMs > 0) || !(shortFwdFrom > 0)) {
-          lines.push(`${frame}m skipped, 1-minute pre-history is missing so 3× is undefined`);
+          lines.push(
+            `${frame}m skipped, 1-minute pre-history is missing so 3× is undefined`,
+          );
           continue;
         }
         while (preEnd < nBars && (m.t[preEnd] ?? 0) < shortFwdFrom) preEnd += 1;
         const preStartTs = shortFwdFrom - shortPreMs * 3;
-        while (fromBar < preEnd && (m.t[fromBar] ?? 0) < preStartTs) fromBar += 1;
+        while (fromBar < preEnd && (m.t[fromBar] ?? 0) < preStartTs)
+          fromBar += 1;
         if (fromBar < WARMUP) fromBar = WARMUP;
         const got = (m.t[preEnd - 1] ?? 0) - (m.t[fromBar] ?? 0);
         const valBars = Math.max(8, Math.round((preEnd - fromBar) * 0.38));
         fitEnd = preEnd - valBars;
-        if (preEnd < WARMUP + 24 || nBars - preEnd < 4 || fitEnd <= fromBar + 4 || got < shortPreMs * 3 * 0.9) {
-          lines.push(`${frame}m skipped, pre-history ${(got / 86_400_000).toFixed(1)}d is under 3× the 1-minute range`);
+        if (
+          preEnd < WARMUP + 24 ||
+          nBars - preEnd < 4 ||
+          fitEnd <= fromBar + 4 ||
+          got < shortPreMs * 3 * 0.9
+        ) {
+          lines.push(
+            `${frame}m skipped, pre-history ${(got / 86_400_000).toFixed(1)}d is under 3× the 1-minute range`,
+          );
           continue;
         }
       } else {
-        const dayBars = Math.max(8, Math.round(((input.dayBars ?? (24 * 60) / intervalMin) * intervalMin) / frame));
+        const dayBars = Math.max(
+          8,
+          Math.round(
+            ((input.dayBars ?? (24 * 60) / intervalMin) * intervalMin) / frame,
+          ),
+        );
         const histDays = (nBars * frame) / 1440;
         const fwdDays = Math.min(forwardDays, Math.max(0.5, histDays * 0.3));
-        const forwardBars = Math.max(8, Math.min(nBars - WARMUP - 16, Math.round(dayBars * fwdDays)));
-        preEnd = input.forwardFromTs === undefined
-          ? nBars - forwardBars
-          : m.t.findIndex((ts) => ts >= input.forwardFromTs!);
+        const forwardBars = Math.max(
+          8,
+          Math.min(nBars - WARMUP - 16, Math.round(dayBars * fwdDays)),
+        );
+        preEnd =
+          input.forwardFromTs === undefined
+            ? nBars - forwardBars
+            : m.t.findIndex((ts) => ts >= input.forwardFromTs!);
         const valBars = Math.max(8, Math.round((nBars - preEnd) * 0.55));
-        fitEnd = Math.min(preEnd - valBars, WARMUP + Math.floor((preEnd - WARMUP) * 0.55));
+        fitEnd = Math.min(
+          preEnd - valBars,
+          WARMUP + Math.floor((preEnd - WARMUP) * 0.55),
+        );
         if (!(forwardBars > 0) || fitEnd <= WARMUP + 4 || preEnd - fitEnd < 8) {
           lines.push(`${frame}m skipped, not enough pre-history`);
           continue;
@@ -1899,7 +2725,17 @@ function* scanMtfPack(input: MtfInput): Generator<void, MtfPack> {
       };
       const lanes: LaneBook[] = [];
       for (const cfg of configs(1, 0.4, true)) {
-        lanes.push(simulateLane(m, cfg, costRate, notional, minDistMult, input, higher.length ? allow : undefined));
+        lanes.push(
+          simulateLane(
+            m,
+            cfg,
+            costRate,
+            notional,
+            minDistMult,
+            input,
+            higher.length ? allow : undefined,
+          ),
+        );
         yield;
       }
       m.signals.clear();
@@ -1927,8 +2763,22 @@ function* scanMtfPack(input: MtfInput): Generator<void, MtfPack> {
       lanes.forEach((lane, idx) => {
         for (const [ln, sn, nn, pn] of windows) {
           for (const quorum of input.posNeeds ?? [pn]) {
-            const pick = bestGate(lane, idx, fitEnd, preEnd, equity0, minPf0, ratio, ln, sn, nn, quorum, gateOpts);
-            if (pick && (!frameBest || pick.score > frameBest.score)) frameBest = pick;
+            const pick = bestGate(
+              lane,
+              idx,
+              fitEnd,
+              preEnd,
+              equity0,
+              minPf0,
+              ratio,
+              ln,
+              sn,
+              nn,
+              quorum,
+              gateOpts,
+            );
+            if (pick && (!frameBest || pick.score > frameBest.score))
+              frameBest = pick;
           }
         }
       });
@@ -1941,7 +2791,17 @@ function* scanMtfPack(input: MtfInput): Generator<void, MtfPack> {
       }
       const picked: GatePick = frameBest;
       const lane = lanes[picked.lane]!;
-      const rows = gatedRows(lane, preEnd, nBars, picked.longN, picked.shortN, picked.lastN, picked.minPf, picked.posNeed, 1);
+      const rows = gatedRows(
+        lane,
+        preEnd,
+        nBars,
+        picked.longN,
+        picked.shortN,
+        picked.lastN,
+        picked.minPf,
+        picked.posNeed,
+        1,
+      );
       const stats = statsOf(rows, equity0);
       const preToTs = m.t[preEnd - 1] ?? 0;
       const mult = shortPreMs > 0 ? span / shortPreMs : 1;
@@ -1967,11 +2827,13 @@ function* scanMtfPack(input: MtfInput): Generator<void, MtfPack> {
         type: lane.cfg.type,
         preToTs,
         fwdFromTs: m.t[preEnd] ?? 0,
-        });
+      });
     }
   }
 
-  const trades = chosen.flatMap((row) => row.trades).sort((a, b) => a.exitTs - b.exitTs || a.entryTs - b.entryTs);
+  const trades = chosen
+    .flatMap((row) => row.trades)
+    .sort((a, b) => a.exitTs - b.exitTs || a.entryTs - b.entryTs);
   const stats = statsOf(trades, equity0);
   chosen.sort((a, b) => b.score - a.score);
   const lead = chosen[0];
@@ -2037,11 +2899,22 @@ interface SymbolPass {
   execPassed: ClosedTrade[];
 }
 
-export function allocateReplay(trades: DeskTrade[], markets: number, notional: number, cap: number, ranked = false) {
-  const turn = (trade: DeskTrade) => (trade.base + markets - trade.entryBar % markets) % markets;
-  trades.sort((a, b) => a.entryBar - b.entryBar || (ranked ?
-    (b.axisPriority ?? 0) - (a.axisPriority ?? 0) :
-    turn(a) - turn(b) || a.lane.localeCompare(b.lane)));
+export function allocateReplay(
+  trades: DeskTrade[],
+  markets: number,
+  notional: number,
+  cap: number,
+  ranked = false,
+) {
+  const turn = (trade: DeskTrade) =>
+    (trade.base + markets - (trade.entryBar % markets)) % markets;
+  trades.sort(
+    (a, b) =>
+      a.entryBar - b.entryBar ||
+      (ranked
+        ? (b.axisPriority ?? 0) - (a.axisPriority ?? 0)
+        : turn(a) - turn(b) || a.lane.localeCompare(b.lane)),
+  );
   const open = new Map<number, DeskTrade>();
   const seen = new Map<number, Set<string>>();
   const allocation = { duplicate: 0, occupied: 0, concurrent: 0, notional: 0 };
@@ -2060,7 +2933,7 @@ export function allocateReplay(trades: DeskTrade[], markets: number, notional: n
     }
     if (trade.config) {
       let market = seen.get(trade.base);
-      if (!market) seen.set(trade.base, market = new Set());
+      if (!market) seen.set(trade.base, (market = new Set()));
       const key = `${trade.config}:${trade.side}:${trade.notional}`;
       if (market.has(key)) {
         allocation.duplicate++;
@@ -2078,10 +2951,20 @@ export function allocateReplay(trades: DeskTrade[], markets: number, notional: n
     }
   }
   trades.length = write;
-  return { allocation, overlap: allocation.duplicate + allocation.occupied + allocation.concurrent + allocation.notional };
+  return {
+    allocation,
+    overlap:
+      allocation.duplicate +
+      allocation.occupied +
+      allocation.concurrent +
+      allocation.notional,
+  };
 }
 
-function summarizeEnd(short: number, rows: ExecReplay["end"][]): ExecReplay["end"] {
+function summarizeEnd(
+  short: number,
+  rows: ExecReplay["end"][],
+): ExecReplay["end"] {
   if (!short) return undefined;
   const total = { short, candidates: 0, insufficient: 0, belowPf: 0 };
   for (const row of rows) {
@@ -2097,14 +2980,27 @@ function checkSimTape(input: SimInput) {
   if (intervalMin === 60) throw new Error("60-minute execution is disabled.");
   const reference = input.series[0];
   const span = intervalMin * 60_000;
-  if (!(intervalMin > 0) || !reference?.length || input.bases.length !== input.series.length ||
-      new Set(input.bases).size !== input.bases.length ||
-      input.series.some(rows => rows.length !== reference.length || rows.some((bar, i) => bar.t !== reference[0]!.t + i * span))) {
-    throw new Error("Simulation requires unique symbols and aligned candles with no missing intervals.");
+  if (
+    !(intervalMin > 0) ||
+    !reference?.length ||
+    input.bases.length !== input.series.length ||
+    new Set(input.bases).size !== input.bases.length ||
+    input.series.some(
+      (rows) =>
+        rows.length !== reference.length ||
+        rows.some((bar, i) => bar.t !== reference[0]!.t + i * span),
+    )
+  ) {
+    throw new Error(
+      "Simulation requires unique symbols and aligned candles with no missing intervals.",
+    );
   }
 }
 
-function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimReport> {
+function* scanSim(
+  input: SimInput,
+  scope?: SymbolPass,
+): Generator<void, SimReport> {
   const intervalMin = input.intervalMin;
   const span = intervalMin * 60_000;
   if (!scope) checkSimTape(input);
@@ -2114,20 +3010,36 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   const forwardDays = input.forwardDays ?? 5;
   const forwardBars = dayBars * forwardDays;
   const preEnd = nBars - forwardBars;
-  const fitEnd = Math.min(preEnd - dayBars, WARMUP + Math.floor((preEnd - WARMUP) * 0.62));
-  if (!(m.t[0]! > 0) || !Number.isInteger(forwardBars) || !(forwardBars > 0) || fitEnd <= WARMUP + 10 || preEnd - fitEnd < dayBars / 2) {
-    throw new Error("Not enough aligned history for a pre-history pass and a few forward days.");
+  const fitEnd = Math.min(
+    preEnd - dayBars,
+    WARMUP + Math.floor((preEnd - WARMUP) * 0.62),
+  );
+  if (
+    !(m.t[0]! > 0) ||
+    !Number.isInteger(forwardBars) ||
+    !(forwardBars > 0) ||
+    fitEnd <= WARMUP + 10 ||
+    preEnd - fitEnd < dayBars / 2
+  ) {
+    throw new Error(
+      "Not enough aligned history for a pre-history pass and a few forward days.",
+    );
   }
   const taker = input.taker ?? input.feeRate ?? 0.00055;
   const maker = input.maker ?? taker;
   const slipOfFees = input.slipOfFees ?? 0.2;
   const bookedCostRate = positionCostRate(taker, maker, slipOfFees);
-  const qualificationSlip = input.entryPolicy === "evidence" ? Math.max(slipOfFees, input.qualificationSlipOfFees ?? slipOfFees) : slipOfFees;
-  if (!Number.isFinite(qualificationSlip) || qualificationSlip > 1) throw new Error("Qualification slippage must be within 0–1 of fees.");
+  const qualificationSlip =
+    input.entryPolicy === "evidence"
+      ? Math.max(slipOfFees, input.qualificationSlipOfFees ?? slipOfFees)
+      : slipOfFees;
+  if (!Number.isFinite(qualificationSlip) || qualificationSlip > 1)
+    throw new Error("Qualification slippage must be within 0–1 of fees.");
   const costRate = positionCostRate(taker, maker, qualificationSlip);
   const notional = input.notional ?? 6000;
   const equity0 = input.equity ?? 10_000;
   const minPf0 = input.minPf ?? DEFAULT_MIN_PF;
+  const stepPfRules: StepPfRules = { ...DEFAULT_STEP_PF, ...input.stepPf };
   const ratio = input.pfOrderRatio ?? 4;
   const volumeScale = (input.volumeRatio ?? 0.12) / 0.12;
   const dynDefault = input.dynRatio ?? 0.4;
@@ -2140,21 +3052,55 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   const longGrid = uniqNums([...LONG_GRID, longN]);
   const shortGrid = uniqNums([...SHORT_GRID, shortN]);
   const lastGrid = uniqNums([...LAST_GRID, lastN]);
-  const posGrid = uniqNums(input.posNeeds ?? POS_GRID.filter((quorum) => quorum >= posNeed0));
-  const reject: Rejections = { thin: 0, pnl: 0, recent: 0, hours: 0, spike: 0, shut: 0 };
+  const posGrid = uniqNums(
+    input.posNeeds ?? POS_GRID.filter((quorum) => quorum >= posNeed0),
+  );
+  const reject: Rejections = {
+    thin: 0,
+    pnl: 0,
+    recent: 0,
+    hours: 0,
+    spike: 0,
+    shut: 0,
+  };
   const configuredEvidence = input.evidence ?? REPLAY_EVIDENCE;
-  const evidenceRule = input.entryPolicy === "evidence" ? {
-    ...configuredEvidence,
-    minPf: Math.max(minPf0, configuredEvidence.minPf),
-    lastPf: Math.max(minPf0, configuredEvidence.lastPf),
-  } : null;
-  const baseShortNs = evidenceRule ? (input.baseShortNs ?? input.stageWindows?.base.short ?? (input.evidence ? [input.evidence.short ?? 0] : BASE_SHORT_NS)) : [0];
-  if (!baseShortNs.length || new Set(baseShortNs).size !== baseShortNs.length ||
-    baseShortNs.some(n => n !== 0 && !BASE_SHORT_NS.some(short => short === n))) {
-    throw new Error("Base Short accepts independent windows of 6, 9, or 12 closes (0 for a control).");
+  const evidenceRule =
+    input.entryPolicy === "evidence"
+      ? {
+          ...configuredEvidence,
+          minPf: Math.max(minPf0, configuredEvidence.minPf),
+          lastPf: Math.max(minPf0, configuredEvidence.lastPf),
+        }
+      : null;
+  const baseShortNs = evidenceRule
+    ? (input.baseShortNs ??
+      input.stageWindows?.base.short ??
+      (input.evidence ? [input.evidence.short ?? 0] : BASE_SHORT_NS))
+    : [0];
+  if (
+    !baseShortNs.length ||
+    new Set(baseShortNs).size !== baseShortNs.length ||
+    baseShortNs.some(
+      (n) => n !== 0 && !BASE_SHORT_NS.some((short) => short === n),
+    )
+  ) {
+    throw new Error(
+      "Base Short accepts independent windows of 6, 9, or 12 closes (0 for a control).",
+    );
   }
-  const all = configs(volumeScale, dynDefault, false, input.researchSignals, input.researchPositions, input.autoHold, input.tightTpAtr, input.autoHoldLocal, input.crossProjectSignals, input.positionRanges);
-  const independentDirections = baseShortNs.some(n => n > 0);
+  const all = configs(
+    volumeScale,
+    dynDefault,
+    false,
+    input.researchSignals,
+    input.researchPositions,
+    input.autoHold,
+    input.tightTpAtr,
+    input.autoHoldLocal,
+    input.crossProjectSignals,
+    input.positionRanges,
+  );
+  const independentDirections = baseShortNs.some((n) => n > 0);
   const walkConfigs = new Map<string, Config>();
   for (const cfg of all) {
     if (independentDirections && cfg.side === "both") {
@@ -2170,7 +3116,10 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   const excludedProfiles: string[] = [];
   if (evidenceRule && input.includeWeakConfigs === false) {
     for (const [id, config] of walkConfigs) {
-      if (id !== BASELINE_ID && isReplayProfileDisabled(config.type, id, intervalMin)) {
+      if (
+        id !== BASELINE_ID &&
+        isReplayProfileDisabled(config.type, id, intervalMin)
+      ) {
         excludedProfiles.push(id);
         walkConfigs.delete(id);
       }
@@ -2178,31 +3127,69 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   }
   const shortByLane: number[] = [];
   const stageLast = input.stageLast ?? DISABLED_STAGE_LAST;
-  const stageGrids = new Map(baseShortNs.map(short => [short, input.stageWindows ?
-    { ...input.stageWindows, base: { ...input.stageWindows.base, short: [short] } } :
-    stageGrid([short], input.evidence ? [configuredEvidence.history] : BASE_LONG_NS, input.stageLast)]));
+  const stageGrids = new Map(
+    baseShortNs.map((short) => [
+      short,
+      input.stageWindows
+        ? {
+            ...input.stageWindows,
+            base: { ...input.stageWindows.base, short: [short] },
+          }
+        : stageGrid(
+            [short],
+            input.evidence ? [configuredEvidence.history] : BASE_LONG_NS,
+            input.stageLast,
+          ),
+    ]),
+  );
   for (const grid of stageGrids.values()) checkStageGrid(grid);
-  const productionGrid = (index: number) => stageGrids.get(shortByLane[index] ?? baseShortNs[0]!)!;
-  if (Object.keys(DISABLED_STAGE_LAST).some(key => {
-    const count = stageLast[key as keyof StageLast];
-    return !Number.isInteger(count) || count < 0 || count > 5;
-  })) throw new Error("Stage Last windows must be integers from 0 to 5.");
-  const axes = input.axisPrevious ?? (independentDirections ? AXIS_PREVIOUS : [0]);
-  if (!axes.length || new Set(axes).size !== axes.length ||
-    axes.some(n => !AXIS_PREVIOUS.some(valid => valid === n))) throw new Error("Invalid Axis Previous windows.");
-  const directionalBlock = (input.directionalBlock ?? false) || independentDirections || Object.values(stageLast).some(Boolean);
-  const risk = evidenceRule && input.maxStopRate === undefined ? { ...input, maxStopRate: REPLAY_MAX_STOP_RATE } : input;
+  const productionGrid = (index: number) =>
+    stageGrids.get(shortByLane[index] ?? baseShortNs[0]!)!;
+  if (
+    Object.keys(DISABLED_STAGE_LAST).some((key) => {
+      const count = stageLast[key as keyof StageLast];
+      return !Number.isInteger(count) || count < 0 || count > 5;
+    })
+  )
+    throw new Error("Stage Last windows must be integers from 0 to 5.");
+  const axes =
+    input.axisPrevious ?? (independentDirections ? AXIS_PREVIOUS : [0]);
+  if (
+    !axes.length ||
+    new Set(axes).size !== axes.length ||
+    axes.some((n) => !AXIS_PREVIOUS.some((valid) => valid === n))
+  )
+    throw new Error("Invalid Axis Previous windows.");
+  const directionalBlock =
+    (input.directionalBlock ?? false) ||
+    independentDirections ||
+    Object.values(stageLast).some(Boolean);
+  const risk =
+    evidenceRule && input.maxStopRate === undefined
+      ? { ...input, maxStopRate: REPLAY_MAX_STOP_RATE }
+      : input;
   const endShort = input.execConfirmN ?? EXEC_END_SHORT_N;
   if (!Number.isInteger(endShort) || endShort < 0 || endShort > 24) {
     throw new Error("Exec confirmation must be a window of 0–24 samples.");
   }
   const buffer = input.validationCostBuffer ?? 0;
-  if (!Number.isFinite(buffer) || buffer < 0 || buffer > .5) throw new Error("Validation cost buffer must be within 0–0.5 of fees.");
-  const extraCost = positionCostRate(taker, maker, qualificationSlip + buffer) - costRate;
-  const coordinationFloor = (floor: number, n: number) =>
-    effectiveMinPf(Math.max(minPf0, floor), n, evidenceRule?.autoPf ?? false, evidenceRule?.autoMargin);
+  if (!Number.isFinite(buffer) || buffer < 0 || buffer > 0.5)
+    throw new Error("Validation cost buffer must be within 0–0.5 of fees.");
+  const extraCost =
+    positionCostRate(taker, maker, qualificationSlip + buffer) - costRate;
+  const coordinationFloor = (floor: number, n: number, minPf = minPf0) =>
+    effectiveMinPf(
+      Math.max(minPf, floor),
+      n,
+      evidenceRule?.autoPf ?? false,
+      evidenceRule?.autoMargin,
+    );
   const lanes: LaneBook[] = [];
-  const paused: { indices: number[]; walk: Generator<LaneBook, LaneBook>; baseline: boolean }[] = [];
+  const paused: {
+    indices: number[];
+    walk: Generator<LaneBook, LaneBook>;
+    baseline: boolean;
+  }[] = [];
   const configsByLane: Config[] = [];
   let baselineIndex = 0;
   let baselineHistory: LaneBook | undefined;
@@ -2210,15 +3197,30 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     if (evidenceRule) {
       // The raw close tape depends on signal and risk settings. Each Short and
       // direction owns its admission stream and only shares this immutable tape.
-      const walk = walkLane(m, cfg, costRate, notional, minDistMult, risk, undefined, preEnd, input.keepAll);
+      const walk = walkLane(
+        m,
+        cfg,
+        costRate,
+        notional,
+        minDistMult,
+        risk,
+        undefined,
+        preEnd,
+        input.keepAll,
+      );
       const history = walk.next().value;
       const isBaseline = cfg.id === BASELINE_ID;
       if (isBaseline) baselineHistory = history;
-      const indices = (isBaseline && independentDirections ? [] : baseShortNs).map(short => {
+      const indices = (
+        isBaseline && independentDirections ? [] : baseShortNs
+      ).map((short) => {
         const index = lanes.length;
         lanes.push(history);
         shortByLane.push(short);
-        configsByLane.push({ ...cfg, id: short ? `${cfg.id} · B-S${short}` : cfg.id });
+        configsByLane.push({
+          ...cfg,
+          id: short ? `${cfg.id} · B-S${short}` : cfg.id,
+        });
         return index;
       });
       if (isBaseline && indices.length) baselineIndex = indices[0]!;
@@ -2232,95 +3234,220 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   }
   const baseLane = baselineHistory ?? lanes[baselineIndex]!;
 
-  const grid = longGrid.length * shortGrid.length * lastGrid.length * posGrid.length * MIN_PF_LIFT.length;
+  const grid =
+    longGrid.length *
+    shortGrid.length *
+    lastGrid.length *
+    posGrid.length *
+    MIN_PF_LIFT.length;
   let passed = 0;
   const laneBest = new Map<number, GatePick>();
   const historicalSelection = input.historicalSelection === true;
-  const axisEntries = new Map<number, Map<ClosedTrade, { key: string; pf: number }>>();
-  const forwardExecLedgers: { incoming: ClosedTrade[]; passed: ClosedTrade[]; insufficient: number; belowPf: number; end?: ExecReplay["end"] }[] = [];
+  const axisEntries = new Map<
+    number,
+    Map<ClosedTrade, { key: string; pf: number }>
+  >();
+  const forwardExecLedgers: {
+    incoming: ClosedTrade[];
+    passed: ClosedTrade[];
+    insufficient: number;
+    belowPf: number;
+    end?: ExecReplay["end"];
+  }[] = [];
   const block = new Map<number, NonNullable<SimLane["block"]>>();
   const eligible: number[] = [];
   lanes.forEach((lane, idx) => {
-    if (evidenceRule || countClosedBefore(lane.exitBars, preEnd) >= 8) eligible.push(idx);
+    if (evidenceRule || countClosedBefore(lane.exitBars, preEnd) >= 8)
+      eligible.push(idx);
   });
   for (const li of eligible) {
     const lane = lanes[li]!;
-    const raw = rawOf(lane, fitEnd, preEnd, equity0, minPf0);
+    const laneMinPf = laneTpStepPf(lane, preEnd, minPf0, stepPfRules);
+    const laneCoordinationFloor = (floor: number, n: number) =>
+      coordinationFloor(floor, n, laneMinPf);
+    const raw = rawOf(lane, fitEnd, preEnd, equity0, laneMinPf);
     if (raw.fail) reject[raw.fail] += 1;
     if (raw.fail && !evidenceRule) continue;
     if (evidenceRule) {
-      const rule = { ...evidenceRule, short: shortByLane[li] };
-      const boundary = directionalBlock ? null :
-        evidenceAt(evidencePrefix(lane.trades.map(trade => trade.net)), lane.trades.length, rule);
-      const directionalEvidence = directionalBlock ? (["long", "short"] as const)
-        .filter(side => lane.cfg.side === "both" || lane.cfg.side === side)
-        .map(side => {
-          const nets = lane.trades.filter(trade => trade.side === side).map(trade => trade.net);
-          const result = evidenceAt(evidencePrefix(nets), nets.length, rule);
-          return { side, samples: nets.length, ok: result.ok, historyPf: result.historyPf, recentPf: result.recentPf, shortPf: result.shortPf };
-        }) : undefined;
+      const rule = {
+        ...evidenceRule,
+        minPf: laneTpStepPf(lane, preEnd, evidenceRule.minPf, stepPfRules),
+        lastPf: laneTpStepPf(lane, preEnd, evidenceRule.lastPf, stepPfRules),
+        short: shortByLane[li],
+      };
+      const boundary = directionalBlock
+        ? null
+        : evidenceAt(
+            evidencePrefix(lane.trades.map((trade) => trade.net)),
+            lane.trades.length,
+            rule,
+          );
+      const directionalEvidence = directionalBlock
+        ? (["long", "short"] as const)
+            .filter(
+              (side) => lane.cfg.side === "both" || lane.cfg.side === side,
+            )
+            .map((side) => {
+              const nets = lane.trades
+                .filter((trade) => trade.side === side)
+                .map((trade) => trade.net);
+              const result = evidenceAt(
+                evidencePrefix(nets),
+                nets.length,
+                rule,
+              );
+              return {
+                side,
+                samples: nets.length,
+                ok: result.ok,
+                historyPf: result.historyPf,
+                recentPf: result.recentPf,
+                shortPf: result.shortPf,
+              };
+            })
+        : undefined;
       const alignment = input.execAligned ?? 0;
-      const aligned =
-        replayExecStage(lane, rule, historicalSelection ? posNeed0 : 0, fitEnd, directionalBlock, endShort, stageLast, productionGrid(li), m.focus === undefined ? configsByLane[li]!.id : `${m.bases[m.focus]} · ${configsByLane[li]!.id}`, undefined, input.auditWindows);
+      const aligned = replayExecStage(
+        lane,
+        rule,
+        historicalSelection ? posNeed0 : 0,
+        fitEnd,
+        directionalBlock,
+        endShort,
+        stageLast,
+        productionGrid(li),
+        m.focus === undefined
+          ? configsByLane[li]!.id
+          : `${m.bases[m.focus]} · ${configsByLane[li]!.id}`,
+        undefined,
+        input.auditWindows,
+      );
       const execVal = statsOf(aligned.passed, equity0, true);
       let previousReal: readonly ClosedTrade[] | undefined;
       let realVal: SimStats | undefined;
       let realStress: SimStats | null = null;
-      const validations = aligned.projections.map(stage => {
+      const validations = aligned.projections.map((stage) => {
         const useExec = Boolean(alignment && stage.exec.length >= 4);
         const rows = useExec ? stage.exec : stage.real;
         const sameReal = !useExec && rows === previousReal;
         const val = sameReal ? realVal! : statsOf(rows, equity0, true);
-        const stress = sameReal ? realStress : extraCost > 0 && val.trades >= 4 ? statsOf(rows.map(trade => ({
-          ...trade, net: trade.net - notional * extraCost,
-        })), equity0, true) : null;
+        const stress = sameReal
+          ? realStress
+          : extraCost > 0 && val.trades >= 4
+            ? statsOf(
+                rows.map((trade) => ({
+                  ...trade,
+                  net: trade.net - notional * extraCost,
+                })),
+                equity0,
+                true,
+              )
+            : null;
         if (!useExec && !sameReal) {
           previousReal = rows;
           realVal = val;
           realStress = stress;
         }
         const held = Math.min(raw.recentPf, raw.valPf, raw.fitPf, val.pf);
-        const reason = raw.fail ?? (alignment >= 2 && !useExec ? "exec-validation-samples" :
-          val.trades < 4 ? "validation-samples" :
-          val.net <= 0 ? "validation-net" : val.winHours / val.hours < .5 ? "validation-hours" :
-          !clearsNeutral(held, coordinationFloor(1.25, val.trades)) ? "validation-pf" :
-          stress && !clearsNeutral(stress.pf, minPf0) ? "validation-cost-pf" : "qualified");
-        const score = reason === "qualified" ?
-          pfOrderScore(Math.min(held, stress?.pf ?? Infinity, 1.8), val.trades, ratio) -
-          Math.log1p(Math.max(val.maxDd / val.net, stress ? stress.maxDd / stress.net : 0)) -
-          (alignment === 1 && !useExec ? .25 : 0) : -Infinity;
+        const reason =
+          raw.fail ??
+          (alignment >= 2 && !useExec
+            ? "exec-validation-samples"
+            : val.trades < 4
+              ? "validation-samples"
+              : val.net <= 0
+                ? "validation-net"
+                : val.winHours / val.hours < 0.5
+                  ? "validation-hours"
+                  : !clearsNeutral(
+                        held,
+                        laneCoordinationFloor(1.25, val.trades),
+                      )
+                    ? "validation-pf"
+                    : stress && !clearsNeutral(stress.pf, laneMinPf)
+                      ? "validation-cost-pf"
+                      : "qualified");
+        const score =
+          reason === "qualified"
+            ? pfOrderScore(
+                Math.min(held, stress?.pf ?? Infinity, 1.8),
+                val.trades,
+                ratio,
+              ) -
+              Math.log1p(
+                Math.max(
+                  val.maxDd / val.net,
+                  stress ? stress.maxDd / stress.net : 0,
+                ),
+              ) -
+              (alignment === 1 && !useExec ? 0.25 : 0)
+            : -Infinity;
         return { stage, rows, val, stress, held, reason, score };
       });
-      const qualifiedSets = validations.filter(row => row.reason === "qualified").sort((a, b) => b.score - a.score);
-      const pick = qualifiedSets[0] ?? validations.find(row => row.stage.real.length) ?? validations[0];
+      const qualifiedSets = validations
+        .filter((row) => row.reason === "qualified")
+        .sort((a, b) => b.score - a.score);
+      const pick =
+        qualifiedSets[0] ??
+        validations.find((row) => row.stage.real.length) ??
+        validations[0];
       const val = pick?.val ?? statsOf(aligned.incoming, equity0, true);
       const reason = pick?.reason ?? raw.fail ?? "validation-samples";
       const qualified = reason === "qualified";
       block.set(li, {
         qualified,
         reason,
+        stepPfFloor: laneMinPf,
         baseShortN: rule.short,
-        baseRequired: Math.min(...productionGrid(li).base.long) + (rule.short ?? 0) + Math.min(...productionGrid(li).base.last),
+        baseRequired:
+          Math.min(...productionGrid(li).base.long) +
+          (rule.short ?? 0) +
+          Math.min(...productionGrid(li).base.last),
         baseValidationAdmissions: aligned.stageCounts.base,
         validationStageCounts: aligned.stageCounts,
-        samples: { baseThin: aligned.shortages.base, fit: raw.fit.length, validation: raw.val.length,
-          recent: raw.recentTrades, rawRequired: raw.sliceNeed, holdoutRequired: 4 },
+        samples: {
+          baseThin: aligned.shortages.base,
+          fit: raw.fit.length,
+          validation: raw.val.length,
+          recent: raw.recentTrades,
+          rawRequired: raw.sliceNeed,
+          holdoutRequired: 4,
+        },
         stageEvaluated: aligned.evaluated,
         stageReached: aligned.reached,
         stageShortages: aligned.shortages,
         stageValidationStats: stageStats(aligned.stageRows, equity0),
-        validationWindows: input.auditWindows ? auditRows(aligned.windows, equity0) : undefined,
-        stageValidation: input.keepAll && !input.auditWindows ? qualifiedSets.map(({ stage, val, reason }) => ({
-          key: stage.key, side: stage.side, window: stage.window, real: stage.real.length,
-          exec: stage.exec.length, pf: roundPf(val.pf), execThin: stage.execThin, reason,
-        })) : undefined,
+        validationWindows: input.auditWindows
+          ? auditRows(aligned.windows, equity0)
+          : undefined,
+        stageValidation:
+          input.keepAll && !input.auditWindows
+            ? qualifiedSets.map(({ stage, val, reason }) => ({
+                key: stage.key,
+                side: stage.side,
+                window: stage.window,
+                real: stage.real.length,
+                exec: stage.exec.length,
+                pf: roundPf(val.pf),
+                execThin: stage.execThin,
+                reason,
+              }))
+            : undefined,
         entryRejects: lane.entryRejects,
         execValidationTrades: execVal?.trades,
         execValidationPf: execVal ? roundPf(execVal.pf) : undefined,
         stressValidationPf: pick?.stress ? roundPf(pick.stress.pf) : undefined,
         directionalEvidence,
-        historyPf: directionalEvidence ? (directionalEvidence.length === 1 ? directionalEvidence[0]!.historyPf : null) : boundary?.historyPf ?? null,
-        recentPf: directionalEvidence ? (directionalEvidence.length === 1 ? directionalEvidence[0]!.recentPf : null) : boundary?.recentPf ?? null,
+        historyPf: directionalEvidence
+          ? directionalEvidence.length === 1
+            ? directionalEvidence[0]!.historyPf
+            : null
+          : (boundary?.historyPf ?? null),
+        recentPf: directionalEvidence
+          ? directionalEvidence.length === 1
+            ? directionalEvidence[0]!.recentPf
+            : null
+          : (boundary?.recentPf ?? null),
         validationTrades: val.trades,
         validationPf: roundPf(val.pf),
         forwardSignals: 0,
@@ -2328,13 +3455,28 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
       });
       if (qualified && pick) {
         const status = block.get(li)!;
-        status.blockValidation = blockProgress(qualifiedSets.map(row => row.stage),
-          rule.lastPf, input.blockVolumeRatio ?? 1, input.blockPfRatio ?? 1.1, fitEnd, false).counts;
+        status.blockValidation = blockProgress(
+          qualifiedSets.map((row) => row.stage),
+          rule.lastPf,
+          input.blockVolumeRatio ?? 1,
+          input.blockPfRatio ?? 1.1,
+          fitEnd,
+          false,
+        ).counts;
         laneBest.set(li, {
-          lane: li, score: pick.score, loPf: pick.held, recentPf: raw.recentPf, longN: evidenceRule.history,
-          shortN: rule.short ?? 0, lastN: evidenceRule.last, posNeed: posNeed0, minPf: evidenceRule.minPf,
-          fit: raw.fit, val: pick.rows, evidenceRows: [],
-          permittedSets: new Set(qualifiedSets.map(row => row.stage.key)),
+          lane: li,
+          score: pick.score,
+          loPf: pick.held,
+          recentPf: raw.recentPf,
+          longN: evidenceRule.history,
+          shortN: rule.short ?? 0,
+          lastN: evidenceRule.last,
+          posNeed: posNeed0,
+          minPf: rule.minPf,
+          fit: raw.fit,
+          val: pick.rows,
+          evidenceRows: [],
+          permittedSets: new Set(qualifiedSets.map((row) => row.stage.key)),
         });
         passed++;
       }
@@ -2344,13 +3486,27 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     if (input.entryPolicy === "validated") {
       const val = statsOf(raw.val, equity0);
       const held = Math.min(raw.loPf, raw.recentPf);
-      if (clearsNeutral(held, Math.max(minPf0, 1.25)) && val.winHours / val.hours >= 0.5) {
+      if (
+        clearsNeutral(held, Math.max(laneMinPf, 1.25)) &&
+        val.winHours / val.hours >= 0.5
+      ) {
         const risk = val.maxDd / Math.max(1, val.net);
-        const score = pfOrderScore(Math.min(held, 1.8), val.trades, ratio) - Math.log1p(risk);
+        const score =
+          pfOrderScore(Math.min(held, 1.8), val.trades, ratio) -
+          Math.log1p(risk);
         laneBest.set(li, {
-          lane: li, score, loPf: held, recentPf: raw.recentPf,
-          longN, shortN, lastN, posNeed: posNeed0, minPf: minPf0,
-          fit: raw.fit, val: raw.val, validated: true,
+          lane: li,
+          score,
+          loPf: held,
+          recentPf: raw.recentPf,
+          longN,
+          shortN,
+          lastN,
+          posNeed: posNeed0,
+          minPf: minPf0,
+          fit: raw.fit,
+          val: raw.val,
+          validated: true,
         });
         passed += 1;
       }
@@ -2362,7 +3518,21 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
       for (const sn of shortGrid) {
         for (const nn of lastGrid) {
           for (const pn of posGrid) {
-            const pick = bestGate(lane, li, fitEnd, preEnd, equity0, minPf0, ratio, ln, sn, nn, pn, undefined, closedAtBoundary);
+            const pick = bestGate(
+              lane,
+              li,
+              fitEnd,
+              preEnd,
+              equity0,
+              laneMinPf,
+              ratio,
+              ln,
+              sn,
+              nn,
+              pn,
+              undefined,
+              closedAtBoundary,
+            );
             if (!pick) continue;
             passed += 1;
             const prev = laneBest.get(li);
@@ -2383,24 +3553,57 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
       if (baseline) baselineForwardLane = end;
       for (const index of indices) {
         let candidate = laneBest.get(index);
-        const rule = { ...evidenceRule, short: shortByLane[index] };
-        const stage = replayExecStage(end, rule, historicalSelection ? posNeed0 : 0, preEnd, directionalBlock, endShort, stageLast,
-          productionGrid(index), m.focus === undefined ? configsByLane[index]!.id : `${m.bases[m.focus]} · ${configsByLane[index]!.id}`, historicalSelection ? candidate?.permittedSets : undefined, input.auditWindows);
+        const lane = lanes[index]!;
+        const rule = {
+          ...evidenceRule,
+          minPf: laneTpStepPf(lane, preEnd, evidenceRule.minPf, stepPfRules),
+          lastPf: laneTpStepPf(lane, preEnd, evidenceRule.lastPf, stepPfRules),
+          short: shortByLane[index],
+        };
+        const stage = replayExecStage(
+          end,
+          rule,
+          historicalSelection ? posNeed0 : 0,
+          preEnd,
+          directionalBlock,
+          endShort,
+          stageLast,
+          productionGrid(index),
+          m.focus === undefined
+            ? configsByLane[index]!.id
+            : `${m.bases[m.focus]} · ${configsByLane[index]!.id}`,
+          historicalSelection ? candidate?.permittedSets : undefined,
+          input.auditWindows,
+        );
         const status = block.get(index)!;
         status.execEnd = stage.end;
         status.forwardStageEvaluated = stage.evaluated;
         status.forwardStageReached = stage.reached;
         status.stageForwardStats = stageStats(stage.stageRows, equity0);
-        if (input.auditWindows) status.forwardWindows = auditRows(stage.windows, equity0);
+        if (input.auditWindows)
+          status.forwardWindows = auditRows(stage.windows, equity0);
         status.forwardStageCounts = stage.stageCounts;
         status.forwardBaseAdmissions = stage.stageCounts.base;
         status.forwardEvaluated = true;
         if (!historicalSelection) {
           status.qualified = stage.passed.length > 0;
-          status.reason = status.qualified ? "last-n-qualified" : "no-forward-last-n-pass";
+          status.reason = status.qualified
+            ? "last-n-qualified"
+            : "no-forward-last-n-pass";
           if (status.qualified && !candidate) {
-            candidate = { lane: index, score: 0, loPf: Number.NaN, recentPf: Number.NaN,
-              longN: 0, shortN: rule.short ?? 0, lastN: 0, posNeed: posNeed0, minPf: rule.minPf, fit: [], val: [] };
+            candidate = {
+              lane: index,
+              score: 0,
+              loPf: Number.NaN,
+              recentPf: Number.NaN,
+              longN: 0,
+              shortN: rule.short ?? 0,
+              lastN: 0,
+              posNeed: posNeed0,
+              minPf: rule.minPf,
+              fit: [],
+              val: [],
+            };
             laneBest.set(index, candidate);
           } else if (!status.qualified && candidate) {
             laneBest.delete(index);
@@ -2408,30 +3611,72 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
           }
         }
         if (input.keepAll || candidate) lanes[index] = end;
-        const eligibleSets = stage.projections.filter(row => row.exec.length > 0);
-        const allocatedSets = historicalSelection ? eligibleSets.filter(row => candidate?.permittedSets?.has(row.key)) : eligibleSets;
-        status.stageForward = input.keepAll && !input.auditWindows ? allocatedSets.map(row => ({
-          key: row.key, window: row.window, side: row.side, real: row.real.length, exec: row.exec.length,
-          pf: statsOf(row.exec, equity0).pf, execThin: row.execThin, reason: "qualified",
-        })) : undefined;
+        const eligibleSets = stage.projections.filter(
+          (row) => row.exec.length > 0,
+        );
+        const allocatedSets = historicalSelection
+          ? eligibleSets.filter((row) => candidate?.permittedSets?.has(row.key))
+          : eligibleSets;
+        status.stageForward =
+          input.keepAll && !input.auditWindows
+            ? allocatedSets.map((row) => ({
+                key: row.key,
+                window: row.window,
+                side: row.side,
+                real: row.real.length,
+                exec: row.exec.length,
+                pf: statsOf(row.exec, equity0).pf,
+                execThin: row.execThin,
+                reason: "qualified",
+              }))
+            : undefined;
         status.axisCoordination = { sets: 0, entries: 0, qualifiedSets: 0 };
-        const axisAllocation = new Map<ClosedTrade, { key: string; pf: number }>();
+        const axisAllocation = new Map<
+          ClosedTrade,
+          { key: string; pf: number }
+        >();
         for (const parent of eligibleSets) {
-          const coordinated = coordinateAxis(parent.allExec, parent.key, rule, axes);
+          const coordinated = coordinateAxis(
+            parent.allExec,
+            parent.key,
+            rule,
+            axes,
+          );
           for (const child of coordinated) {
-            const rows = child.rows.filter(row => row.entryBar >= preEnd);
+            const rows = child.rows.filter((row) => row.entryBar >= preEnd);
             if (!rows.length) continue;
             status.axisCoordination.sets++;
             status.axisCoordination.entries += rows.length;
-            const holdout = historicalSelection ?
-              statsOf(child.rows.filter(row => row.entryBar >= fitEnd && row.exitBar < preEnd), equity0, true) : null;
-            if (holdout && (holdout.trades < 4 || holdout.net <= 0 || holdout.winHours / holdout.hours < .5 ||
-              !clearsNeutral(holdout.pf, coordinationFloor(1.25, holdout.trades)))) continue;
+            const holdout = historicalSelection
+              ? statsOf(
+                  child.rows.filter(
+                    (row) => row.entryBar >= fitEnd && row.exitBar < preEnd,
+                  ),
+                  equity0,
+                  true,
+                )
+              : null;
+            if (
+              holdout &&
+              (holdout.trades < 4 ||
+                holdout.net <= 0 ||
+                holdout.winHours / holdout.hours < 0.5 ||
+                !clearsNeutral(
+                  holdout.pf,
+                  coordinationFloor(1.25, holdout.trades),
+                ))
+            )
+              continue;
             const score = holdout?.pf ?? 0;
             status.axisCoordination.qualifiedSets++;
             for (const row of rows) {
               const previous = axisAllocation.get(row);
-              if (!previous || (historicalSelection ? score > previous.pf : child.key < previous.key)) {
+              if (
+                !previous ||
+                (historicalSelection
+                  ? score > previous.pf
+                  : child.key < previous.key)
+              ) {
                 axisAllocation.set(row, { key: child.key, pf: score });
               }
             }
@@ -2443,50 +3688,92 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
           candidate.setOwners = stage.owners;
           status.forwardSignals = stage.passed.length;
         }
-        const countProgress = blockProgress(eligibleSets, rule.lastPf, input.blockVolumeRatio ?? 1, input.blockPfRatio ?? 1.1,
-          preEnd, Boolean(input.keepAll && !input.auditWindows && candidate), input.blockPauseBars);
+        const countProgress = blockProgress(
+          eligibleSets,
+          rule.lastPf,
+          input.blockVolumeRatio ?? 1,
+          input.blockPfRatio ?? 1.1,
+          preEnd,
+          Boolean(input.keepAll && !input.auditWindows && candidate),
+          input.blockPauseBars,
+        );
         status.blockForward = countProgress.counts;
-        if (input.keepAll) status.blockRelations = countProgress.relations.map(row => ({
-          market: m.bases[row.market]!, side: row.side, rows: row.rows,
-        }));
-        if (input.keepAll && candidate) status.exec = statsOf(stage.passed, equity0);
-        if (!historicalSelection || candidate) forwardExecLedgers.push({
-          incoming: stage.incoming, passed: stage.passed, insufficient: stage.insufficient, belowPf: stage.belowPf, end: stage.end,
-        });
+        if (input.keepAll)
+          status.blockRelations = countProgress.relations.map((row) => ({
+            market: m.bases[row.market]!,
+            side: row.side,
+            rows: row.rows,
+          }));
+        if (input.keepAll && candidate)
+          status.exec = statsOf(stage.passed, equity0);
+        if (!historicalSelection || candidate)
+          forwardExecLedgers.push({
+            incoming: stage.incoming,
+            passed: stage.passed,
+            insufficient: stage.insufficient,
+            belowPf: stage.belowPf,
+            end: stage.end,
+          });
       }
       yield;
     }
   }
   m.signals.clear();
   m.nextSignals?.clear();
-  const baseFwd = baselineForwardLane.trades.filter((trade) => trade.entryBar >= preEnd);
+  const baseFwd = baselineForwardLane.trades.filter(
+    (trade) => trade.entryBar >= preEnd,
+  );
   const bookCostDelta = costRate - bookedCostRate;
-  const baselineRows = bookCostDelta === 0 ? baseFwd : baseFwd.map(trade => ({
-    ...trade, net: trade.net + notional * bookCostDelta,
-  }));
+  const baselineRows =
+    bookCostDelta === 0
+      ? baseFwd
+      : baseFwd.map((trade) => ({
+          ...trade,
+          net: trade.net + notional * bookCostDelta,
+        }));
   const baseline = statsOf(baselineRows, equity0);
   if (scope) for (const row of baselineRows) scope.baseline.push(row);
-  const candidates = (input.entryPolicy === "validated" || evidenceRule ? 1 : grid) * lanes.length;
+  const candidates =
+    (input.entryPolicy === "validated" || evidenceRule ? 1 : grid) *
+    lanes.length;
 
   const families = new Map<string, GatePick>();
   for (const candidate of laneBest.values()) {
     const type = lanes[candidate.lane]!.cfg.type;
     const previous = families.get(type);
-    if (!previous || candidate.score > previous.score) families.set(type, candidate);
+    if (!previous || candidate.score > previous.score)
+      families.set(type, candidate);
   }
   const ranked = [...families.values()].sort((a, b) => b.score - a.score);
   const portfolio: GatePick[] = [];
   const lead = ranked[0];
   if (evidenceRule) {
-    portfolio.push(...(historicalSelection ? [...laneBest.values()].sort((a, b) => b.score - a.score) : laneBest.values()));
-  } else if (lead && clearsNeutral(lead.loPf, coordinationFloor(1.3, lead.val.length))) {
+    portfolio.push(
+      ...(historicalSelection
+        ? [...laneBest.values()].sort((a, b) => b.score - a.score)
+        : laneBest.values()),
+    );
+  } else if (
+    lead &&
+    clearsNeutral(
+      lead.loPf,
+      coordinationFloor(1.3, lead.val.length, lead.minPf),
+    )
+  ) {
     portfolio.push(lead);
     const leadConfig = configsByLane[lead.lane]!;
     const second = ranked.slice(1).find((candidate) => {
       const config = configsByLane[candidate.lane]!;
-      const stacked = leadConfig.side !== "both" && leadConfig.side === config.side;
-      return !stacked && candidate.loPf >= lead.loPf * 0.9 &&
-        clearsNeutral(candidate.loPf, coordinationFloor(1.25, candidate.val.length));
+      const stacked =
+        leadConfig.side !== "both" && leadConfig.side === config.side;
+      return (
+        !stacked &&
+        candidate.loPf >= lead.loPf * 0.9 &&
+        clearsNeutral(
+          candidate.loPf,
+          coordinationFloor(1.25, candidate.val.length, candidate.minPf),
+        )
+      );
     });
     if (second) portfolio.push(second);
   }
@@ -2495,18 +3782,31 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     const candidate = laneBest.get(index)!;
     const cfg = lanes[index]!.cfg;
     const leadCfg = lead && lanes[lead.lane]!.cfg;
-    item.coordination = portfolio.some(pick => pick.lane === index) ? "selected" :
-      !portfolio.length || !lead || !leadCfg ? "lead-pf" :
-      portfolio.some(pick => lanes[pick.lane]!.cfg.type === cfg.type) ? "family-already-selected" :
-      leadCfg.side !== "both" && leadCfg.side === cfg.side ? "direction-overlap" :
-      candidate.loPf < lead.loPf * .9 || !clearsNeutral(candidate.loPf, coordinationFloor(1.25, candidate.val.length)) ?
-        "partner-pf" : "lower-rank";
+    item.coordination = portfolio.some((pick) => pick.lane === index)
+      ? "selected"
+      : !portfolio.length || !lead || !leadCfg
+        ? "lead-pf"
+        : portfolio.some((pick) => lanes[pick.lane]!.cfg.type === cfg.type)
+          ? "family-already-selected"
+          : leadCfg.side !== "both" && leadCfg.side === cfg.side
+            ? "direction-overlap"
+            : candidate.loPf < lead.loPf * 0.9 ||
+                !clearsNeutral(
+                  candidate.loPf,
+                  coordinationFloor(1.25, candidate.val.length),
+                )
+              ? "partner-pf"
+              : "lower-rank";
   }
   const best = portfolio[0] ?? null;
 
   let coordinated: SimStats | null = null;
   let gate: SimGate | null = null;
-  let bookTrades: DeskTrade[] = baseFwd.map((t) => ({ ...t, lane: baseLane.cfg.id, notional }));
+  let bookTrades: DeskTrade[] = baseFwd.map((t) => ({
+    ...t,
+    lane: baseLane.cfg.id,
+    notional,
+  }));
   let stages: SimStage[] = [];
   let mode: "baseline" | "coordinated" = "baseline";
   let label = BASELINE_ID;
@@ -2515,47 +3815,98 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   let allocation: ExecReplay["allocation"];
 
   const volumeFor = (cfg: Config) => {
-    const volume = input.tightTpEqualVolume && !cfg.fixedBracket && !cfg.stepBracket && cfg.tpAtr <= (input.tightTpAtr ?? 2.2)
-      ? Math.max(cfg.volumeRatio, input.volumeRatio ?? 0.12) : cfg.volumeRatio;
-    return Math.min(1, Math.max(0.04, volume * axisVol / AXIS_VOLUME));
+    const volume =
+      input.tightTpEqualVolume &&
+      !cfg.fixedBracket &&
+      !cfg.stepBracket &&
+      cfg.tpAtr <= (input.tightTpAtr ?? 2.2)
+        ? Math.max(cfg.volumeRatio, input.volumeRatio ?? 0.12)
+        : cfg.volumeRatio;
+    return Math.min(1, Math.max(0.04, (volume * axisVol) / AXIS_VOLUME));
   };
 
   if ((best && portfolio.length) || axisEntries.size) {
-    const scales = evidenceRule ? [] : sleeveScales(
-      axisVol,
-      portfolio.map((c) => {
-        const cfg = lanes[c.lane]!.cfg;
-        return input.tightTpEqualVolume && !cfg.fixedBracket && !cfg.stepBracket && cfg.tpAtr <= (input.tightTpAtr ?? 2.2) ?
-          Math.max(cfg.volumeRatio, input.volumeRatio ?? 0.12) : cfg.volumeRatio;
-      }),
+    const scales = evidenceRule
+      ? []
+      : sleeveScales(
+          axisVol,
+          portfolio.map((c) => {
+            const cfg = lanes[c.lane]!.cfg;
+            return input.tightTpEqualVolume &&
+              !cfg.fixedBracket &&
+              !cfg.stepBracket &&
+              cfg.tpAtr <= (input.tightTpAtr ?? 2.2)
+              ? Math.max(cfg.volumeRatio, input.volumeRatio ?? 0.12)
+              : cfg.volumeRatio;
+          }),
+        );
+    const totalScale = Math.max(
+      1,
+      scales.reduce((total, scale) => total + scale, 0),
     );
-    const totalScale = Math.max(1, scales.reduce((total, scale) => total + scale, 0));
     const fwd: DeskTrade[] = [];
     const fwdStages: SimStage[] = [];
     for (let k = 0; k < portfolio.length; k++) {
       const cand = portfolio[k]!;
       const lane = lanes[cand.lane]!;
-      const scale = evidenceRule ? volumeFor(lane.cfg) : (scales[k] ?? 1) / totalScale;
+      const scale = evidenceRule
+        ? volumeFor(lane.cfg)
+        : (scales[k] ?? 1) / totalScale;
       const step = Math.max(4, dayBars >> 1);
-      const rows = cand.evidenceRows ?? (cand.validated
-        ? sliceRows(lane, preEnd, nBars)
-        : gatedRows(lane, preEnd, nBars, cand.longN, cand.shortN, cand.lastN, cand.minPf, cand.posNeed, 1));
+      const rows =
+        cand.evidenceRows ??
+        (cand.validated
+          ? sliceRows(lane, preEnd, nBars)
+          : gatedRows(
+              lane,
+              preEnd,
+              nBars,
+              cand.longN,
+              cand.shortN,
+              cand.lastN,
+              cand.minPf,
+              cand.posNeed,
+              1,
+            ));
       for (const t of rows) {
         const label = configsByLane[cand.lane]!.id;
-        fwd.push({ ...t, net: t.net * scale, lane: cand.setOwners?.get(t) ?? label, notional: notional * scale,
-          config: lane.cfg.id });
+        fwd.push({
+          ...t,
+          net: t.net * scale,
+          lane: cand.setOwners?.get(t) ?? label,
+          notional: notional * scale,
+          config: lane.cfg.id,
+        });
       }
       if (!cand.validated && !cand.evidenceRows) {
         fwdStages.push(
-          ...stageMarks(lane, preEnd, nBars, m.t, cand.longN, cand.shortN, cand.lastN, cand.minPf, cand.posNeed, step),
+          ...stageMarks(
+            lane,
+            preEnd,
+            nBars,
+            m.t,
+            cand.longN,
+            cand.shortN,
+            cand.lastN,
+            cand.minPf,
+            cand.posNeed,
+            step,
+          ),
         );
       }
     }
     for (const [index, entries] of axisEntries) {
       const scale = volumeFor(configsByLane[index]!);
       const lane = lanes[index]!;
-      for (const [trade, set] of entries) fwd.push({ ...trade, net: trade.net * scale, lane: set.key,
-        notional: notional * scale, axisPriority: set.pf, config: lane.cfg.id });
+      for (const [trade, set] of entries)
+        fwd.push({
+          ...trade,
+          net: trade.net * scale,
+          lane: set.key,
+          notional: notional * scale,
+          axisPriority: set.pf,
+          config: lane.cfg.id,
+        });
     }
     if (evidenceRule) {
       if (scope) {
@@ -2565,7 +3916,13 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
         }
         fwd.length = 0;
       } else {
-        ({ allocation, overlap } = allocateReplay(fwd, m.bases.length, notional, input.maxConcurrent ?? 4, historicalSelection));
+        ({ allocation, overlap } = allocateReplay(
+          fwd,
+          m.bases.length,
+          notional,
+          input.maxConcurrent ?? 4,
+          historicalSelection,
+        ));
       }
     }
     fwd.sort((a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar);
@@ -2574,41 +3931,59 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     stages = fwdStages;
     bookTrades = fwd;
     mode = "coordinated";
-    label = evidenceRule ? `${portfolio.length} eligible configurations · ${new Set(fwd.map(row => row.lane)).size} allocated sets`
+    label = evidenceRule
+      ? `${portfolio.length} eligible configurations · ${new Set(fwd.map((row) => row.lane)).size} allocated sets`
       : portfolio.map((c) => configsByLane[c.lane]!.id).join(" + ");
     if (best) {
       const valStats = statsOf(best.val, equity0);
       const fitStats = statsOf(best.fit, equity0);
       const lead = lanes[best.lane]!.cfg;
-      gate = best.validated || best.evidenceRows ? null : {
-        n: best.longN,
-        minPf: best.minPf,
-        stageBars: Math.max(4, dayBars >> 1),
-        posNeed: best.posNeed,
-        hourFilter: false,
-        hours: [],
-        valPf: valStats.pf,
-        valNet: valStats.net,
-        valTrades: valStats.trades,
-        valWinHours: valStats.winHours,
-        valHours: valStats.hours,
-        longN: best.longN,
-        shortN: best.shortN,
-        lastN: best.lastN,
-        trail: lead.trail === "dyn" ? `dyn ${lead.dynRatio}` : lead.trail,
-        dynRatio: lead.dynRatio,
-        pfOrderRatio: ratio,
-      };
-      const partner = portfolio[1] ? configsByLane[portfolio[1].lane]!.id : "none";
-      fitNote = evidenceRule && !historicalSelection ? `${portfolio.length} configurations qualified through Last-N.` :
-        evidenceRule ? `Highest-ranked fit PF ${fitStats.pf} on ${fitStats.trades} trades. ${portfolio.length} qualified configurations reached allocation.` : `Lead fit PF ${fitStats.pf} on ${fitStats.trades} trades, net ${money(fitStats.net)}. Second family ${partner}.`;
+      gate =
+        best.validated || best.evidenceRows
+          ? null
+          : {
+              n: best.longN,
+              minPf: best.minPf,
+              stageBars: Math.max(4, dayBars >> 1),
+              posNeed: best.posNeed,
+              hourFilter: false,
+              hours: [],
+              valPf: valStats.pf,
+              valNet: valStats.net,
+              valTrades: valStats.trades,
+              valWinHours: valStats.winHours,
+              valHours: valStats.hours,
+              longN: best.longN,
+              shortN: best.shortN,
+              lastN: best.lastN,
+              trail: lead.trail === "dyn" ? `dyn ${lead.dynRatio}` : lead.trail,
+              dynRatio: lead.dynRatio,
+              pfOrderRatio: ratio,
+            };
+      const partner = portfolio[1]
+        ? configsByLane[portfolio[1].lane]!.id
+        : "none";
+      fitNote =
+        evidenceRule && !historicalSelection
+          ? `${portfolio.length} configurations qualified through Last-N.`
+          : evidenceRule
+            ? `Highest-ranked fit PF ${fitStats.pf} on ${fitStats.trades} trades. ${portfolio.length} qualified configurations reached allocation.`
+            : `Lead fit PF ${fitStats.pf} on ${fitStats.trades} trades, net ${money(fitStats.net)}. Second family ${partner}.`;
     } else {
       fitNote = `${axisEntries.size} configurations reached allocation through independent Axis evidence.`;
     }
   } else {
     const fit = statsOf(sliceRows(baseLane, WARMUP, fitEnd), equity0);
     const val = statsOf(sliceRows(baseLane, fitEnd, preEnd), equity0);
-    if (evidenceRule || ![fit, val].every((stats) => stats.trades >= 6 && stats.net > 0 && clearsNeutral(stats.pf, Math.max(minPf0, 1.25)))) {
+    if (
+      evidenceRule ||
+      ![fit, val].every(
+        (stats) =>
+          stats.trades >= 6 &&
+          stats.net > 0 &&
+          clearsNeutral(stats.pf, Math.max(minPf0, 1.25)),
+      )
+    ) {
       bookTrades = [];
       label = "FLAT";
     }
@@ -2618,14 +3993,29 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     ? "Evidence-qualified execution only uses the requested execution bars. The separate multi-timeframe pack cannot bypass this gate."
     : "No 1-minute tape was attached, so the RSI, SAR, efficiency, retest and MACD pack ran on the execution bars only.";
   if (!evidenceRule && input.fine && input.fine.series.length >= 2) {
-    const names = new Map(input.fine.bases.map((base, i) => [base, input.fine!.series[i]!]));
+    const names = new Map(
+      input.fine.bases.map((base, i) => [base, input.fine!.series[i]!]),
+    );
     const fineBases = input.bases.filter((base) => names.has(base));
-    const common = input.mid ? fineBases.filter((base) => input.mid!.bases.includes(base)) : [];
-    const shared = common.length >= 4 && common.includes("BTC") ? common : fineBases;
+    const common = input.mid
+      ? fineBases.filter((base) => input.mid!.bases.includes(base))
+      : [];
+    const shared =
+      common.length >= 4 && common.includes("BTC") ? common : fineBases;
     if (shared.length >= 4 && shared.includes("BTC")) {
       const longFrames: NonNullable<MtfInput["longFrames"]> = [];
-      if (input.intervalMin >= 15) longFrames.push({ intervalMin: input.intervalMin, bases: input.bases, series: input.series });
-      if (input.mid && input.mid.intervalMin >= 15 && input.mid.intervalMin !== input.intervalMin) longFrames.push(input.mid);
+      if (input.intervalMin >= 15)
+        longFrames.push({
+          intervalMin: input.intervalMin,
+          bases: input.bases,
+          series: input.series,
+        });
+      if (
+        input.mid &&
+        input.mid.intervalMin >= 15 &&
+        input.mid.intervalMin !== input.intervalMin
+      )
+        longFrames.push(input.mid);
       const pack = yield* scanMtfPack({
         bases: shared,
         series: shared.map((base) => names.get(base)!),
@@ -2650,13 +4040,20 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
       const mainStart = m.t[preEnd]!;
       if (mode === "coordinated" || label === "FLAT") {
         const typeVol = TYPE_VOLUME[pack.type] ?? 0.1;
-        const packShare = mode === "coordinated" ? Math.min(0.32, typeVol / (axisVol + typeVol)) : 1;
+        const packShare =
+          mode === "coordinated"
+            ? Math.min(0.32, typeVol / (axisVol + typeVol))
+            : 1;
         const scale = packShare / Math.max(1, pack.selectedFrames);
         const baseOf = new Map(m.bases.map((base, i) => [base, i]));
         const extra: DeskTrade[] = [];
         let blocked = 0;
         for (const t of pack.trades) {
-          if (!(t.preToTs > 0) || t.preToTs > mainStart || t.entryTs < mainStart) {
+          if (
+            !(t.preToTs > 0) ||
+            t.preToTs > mainStart ||
+            t.entryTs < mainStart
+          ) {
             blocked += 1;
             continue;
           }
@@ -2685,7 +4082,19 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
             mode = "coordinated";
             label = pack.label;
           } else {
-            bookTrades = [...bookTrades.map((trade) => ({ ...trade, net: trade.net * (1 - packShare), notional: trade.notional * (1 - packShare) })), ...extra].sort((a, b) => a.exitBar - b.exitBar || (a.exitTs ?? m.t[a.exitBar]!) - (b.exitTs ?? m.t[b.exitBar]!) || a.entryBar - b.entryBar);
+            bookTrades = [
+              ...bookTrades.map((trade) => ({
+                ...trade,
+                net: trade.net * (1 - packShare),
+                notional: trade.notional * (1 - packShare),
+              })),
+              ...extra,
+            ].sort(
+              (a, b) =>
+                a.exitBar - b.exitBar ||
+                (a.exitTs ?? m.t[a.exitBar]!) - (b.exitTs ?? m.t[b.exitBar]!) ||
+                a.entryBar - b.entryBar,
+            );
             label = `${label} + ${pack.label}`;
           }
           mtfNote = `${pack.note} Forward closes whose pre-history ended before this window were added under the Axis sleeve.`;
@@ -2697,16 +4106,29 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   }
 
   const picks = new Map<string, number>();
-  for (const s of stages) if (s.lane !== "FLAT") picks.set(s.lane, (picks.get(s.lane) ?? 0) + 1);
+  for (const s of stages)
+    if (s.lane !== "FLAT") picks.set(s.lane, (picks.get(s.lane) ?? 0) + 1);
   const laneRows: SimLane[] = lanes.map((lane, index) => {
     const pre = sliceRows(lane, WARMUP, preEnd);
     const fwd = lane.trades.filter((t) => t.entryBar >= preEnd);
     const ps = statsOf(pre, equity0);
     const fs = statsOf(fwd, equity0);
     const endCount = lane.trades.length;
-    const axis = sequentialStages(lane.prefixWin, lane.prefixLoss, endCount, longN, shortN, lastN, minPf0, true);
+    const axis = sequentialStages(
+      lane.prefixWin,
+      lane.prefixLoss,
+      endCount,
+      longN,
+      shortN,
+      lastN,
+      minPf0,
+      true,
+    );
     return {
-      id: m.focus === undefined ? configsByLane[index]!.id : `${m.bases[m.focus]} · ${configsByLane[index]!.id}`,
+      id:
+        m.focus === undefined
+          ? configsByLane[index]!.id
+          : `${m.bases[m.focus]} · ${configsByLane[index]!.id}`,
       type: lane.cfg.type,
       range: lane.cfg.stepBracket?.range,
       preTrades: ps.trades,
@@ -2724,9 +4146,18 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
       ...(evidenceRule ? { block: block.get(index) } : {}),
     };
   });
-  laneRows.sort((a, b) => b.stages - a.stages || (Number.isFinite(b.prePf) ? b.prePf : -1) - (Number.isFinite(a.prePf) ? a.prePf : -1) || b.preNet - a.preNet);
+  laneRows.sort(
+    (a, b) =>
+      b.stages - a.stages ||
+      (Number.isFinite(b.prePf) ? b.prePf : -1) -
+        (Number.isFinite(a.prePf) ? a.prePf : -1) ||
+      b.preNet - a.preNet,
+  );
   const top = laneRows.filter((l) => l.preTrades >= 4).slice(0, 16);
-  const adoptedIds = mode === "coordinated" ? portfolio.map((c) => configsByLane[c.lane]!.id) : [];
+  const adoptedIds =
+    mode === "coordinated"
+      ? portfolio.map((c) => configsByLane[c.lane]!.id)
+      : [];
   for (const id of adoptedIds.reverse()) {
     if (top.some((l) => l.id === id)) continue;
     const row = laneRows.find((l) => l.id === id);
@@ -2745,28 +4176,48 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     if (coordinated) coordinated = statsOf(bookTrades, equity0);
   }
   const bookStats = statsOf(bookTrades, equity0);
-  const byExit = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
-  const incoming = forwardExecLedgers.flatMap(ledger => ledger.incoming).sort(byExit);
-  const passedExec = forwardExecLedgers.flatMap(ledger => ledger.passed).sort(byExit);
+  const byExit = (a: ClosedTrade, b: ClosedTrade) =>
+    a.exitBar - b.exitBar || a.entryBar - b.entryBar;
+  const incoming = forwardExecLedgers
+    .flatMap((ledger) => ledger.incoming)
+    .sort(byExit);
+  const passedExec = forwardExecLedgers
+    .flatMap((ledger) => ledger.passed)
+    .sort(byExit);
   if (scope) {
     for (const row of incoming) scope.execIncoming.push(row);
     for (const row of passedExec) scope.execPassed.push(row);
   }
-  const exec: ExecReplay | undefined = evidenceRule ? {
-    end: summarizeEnd(endShort, forwardExecLedgers.map(row => row.end)),
-    shortN: Math.min(...productionGrid(0).exec.short),
-    shortWindows: [...productionGrid(0).exec.short],
-    qualifiedLanes: laneBest.size,
-    incomingLanes: forwardExecLedgers.filter(ledger => ledger.incoming.length > 0).length,
-    incoming: statsOf(incoming, equity0),
-    passed: statsOf(passedExec, equity0),
-    insufficient: forwardExecLedgers.reduce((total, ledger) => total + ledger.insufficient, 0),
-    belowPf: forwardExecLedgers.reduce((total, ledger) => total + ledger.belowPf, 0),
-    overlap,
-    allocation,
-  } : undefined;
+  const exec: ExecReplay | undefined = evidenceRule
+    ? {
+        end: summarizeEnd(
+          endShort,
+          forwardExecLedgers.map((row) => row.end),
+        ),
+        shortN: Math.min(...productionGrid(0).exec.short),
+        shortWindows: [...productionGrid(0).exec.short],
+        qualifiedLanes: laneBest.size,
+        incomingLanes: forwardExecLedgers.filter(
+          (ledger) => ledger.incoming.length > 0,
+        ).length,
+        incoming: statsOf(incoming, equity0),
+        passed: statsOf(passedExec, equity0),
+        insufficient: forwardExecLedgers.reduce(
+          (total, ledger) => total + ledger.insufficient,
+          0,
+        ),
+        belowPf: forwardExecLedgers.reduce(
+          (total, ledger) => total + ledger.belowPf,
+          0,
+        ),
+        overlap,
+        allocation,
+      }
+    : undefined;
   const book = { ...bookStats, mode, label };
-  const fills: SimFill[] = (input.keepAll ? bookTrades : bookTrades.slice(-40)).map((t) => ({
+  const fills: SimFill[] = (
+    input.keepAll ? bookTrades : bookTrades.slice(-40)
+  ).map((t) => ({
     entryTs: t.entryTs ?? m.t[t.entryBar] ?? fwdFromTs,
     exitTs: t.exitTs ?? m.t[t.exitBar] ?? toTs,
     base: m.bases[t.base] ?? "?",
@@ -2780,7 +4231,11 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
   }));
   const hourRate = book.hours ? book.winHours / book.hours : 0;
   const headline = [
-    mode === "coordinated" ? "Coordinated book" : label === "FLAT" ? "Flat book" : "Baseline book",
+    mode === "coordinated"
+      ? "Coordinated book"
+      : label === "FLAT"
+        ? "Flat book"
+        : "Baseline book",
     `${daysBetween(fwdFromTs, toTs + span)}d forward`,
     money(book.net),
     `PF ${fmtPf(book.pf)}`,
@@ -2791,23 +4246,23 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     `Candles are ${intervalMin}m ${m.bases.join(" ")}. Pre-history ${daysBetween(preFromTs, preToTs)}d through ${new Date(preToTs).toISOString().slice(0, 16)}Z. Forward starts ${new Date(fwdFromTs).toISOString().slice(0, 16)}Z.`,
     `Walked ${walkConfigs.size} signal and position configurations. Evaluated ${eligible.length} configuration and window lanes before the forward cutoff. Added from CTS-A-O, CTS-C and CTS-X: RSI momentum (5 and 8, 35/65 continuation), parabolic SAR 0.02/0.10 and 0.04/0.10 plus the flip-only variants, trend efficiency 10 at 0.30, breakout continuation 20, breakout retest, and MACD 12/26/9. The 1, 5, 15 and 30 minute books use a few days of 1-minute pre-history. A faster bar enters only when the closed higher timeframe agrees. A name whose ATR is triple the basket is skipped.`,
     evidenceRule
-      ? `Block checks independent older and recent samples per lane, with no qualifying-lane fallback. Every qualified set reaches Axis allocation. Duplicate physical entries and concurrent risk limits are applied after evaluation. Replay loss pause is ${input.blockPauseBars ?? 0} completed bars for the losing direction only.`
+      ? `Block checks independent older and recent samples per lane, with no qualifying-lane fallback. Every qualified set reaches Axis allocation. Duplicate physical entries and concurrent risk limits are applied after evaluation. Indication pauses are side-specific: ${input.indicationWinPauseMin ?? 0} minutes after wins, ${input.indicationLossPauseMin ?? 0} after losses; automatic adjustment ${input.autoIndicationPause ? "uses the last 12–60 closes per lane and direction" : "is off"}. Replay loss pause adds ${input.blockPauseBars ?? 0} bars.`
       : `Windows are disjoint: long, then short, then last. Neutral profit factor is ${NEUTRAL_PF.toFixed(2)} (wins equal losses). A block at 1.00 is not a pass. The last block may sit under the full minimum, but not under ${lastFloor(minPf0).toFixed(2)}. The recent half of validation has to clear ${Math.max(minPf0, 1.35).toFixed(2)}, and the gated slice has to clear ${Math.max(minPf0, 1.25).toFixed(2)}. Among lanes that already clear that bar, more orders rank above a hotter book with only a few closes. A print hotter than 2.2 loses rank. Forward entries still have to pass the same blocks. Chosen L${gate?.longN ?? longN} / S${gate?.shortN ?? shortN} / N${gate?.lastN ?? lastN} / pos ${gate?.posNeed ?? posNeed0}.`,
     evidenceRule && !historicalSelection
       ? `Physical allocation permits ${input.maxConcurrent ?? 4} concurrent positions within one replay notional budget, after every enabled set has been evaluated.`
       : `The PF:orders ratio is ${ratio} (1–10, default 4). Comparison scoring uses the weakest validation component and caps its ranking PF at 1.8.`,
     mtfNote,
-    `Replay holds use ${input.autoHold ? "independent candidate lanes" : "native lane durations"}, with a general cap of ${input.maxHoldBars || "none"} bars and a tight-target cap of ${input.tightTpHoldBars || "none"} bars. Additional validation slippage is ${(buffer * 100).toFixed(0)}% of fees.`,
+    `Replay holds use ${input.autoHold ? "independent candidate lanes" : "native lane durations"}, with a ${input.autoMaxHold ? "volatility- and target-based" : "fixed"} maximum hold of ${input.maxHoldMin ?? "unlimited"} minutes, a general cap of ${input.maxHoldBars || "none"} bars, and a tight-target cap of ${input.tightTpHoldBars || "none"} bars. TP-step PF floors are calculated separately for each configuration from its own closed prehistory trades. Additional validation slippage is ${(buffer * 100).toFixed(0)}% of fees.`,
     `Booked round-trip cost is ${(bookedCostRate * 100).toFixed(3)}%. Qualification uses ${(costRate * 100).toFixed(3)}% round-trip costs. Stop and target must clear ${minDistMult}× that cost. Stops above ${((risk.maxStopRate ?? 0.05) * 100).toFixed(2)}% of entry are skipped. Trailing updates apply to the next candle. If a bar hits both, the stop is the fill. The indication pack may lift a stop to that floor so a 1-minute bar is still allowed to trade.`,
     evidenceRule
       ? `Stage Last-N reads the exact preceding set. Each stage evaluates disjoint Long, Short and negative Last windows. Exec, Axis coordination and Block Count results have independent identities. ${historicalSelection ? "Historical shortlist comparison." : "Last-N alone determines which stage sets qualify."} ${fitNote}`
       : best?.validated
-      ? `Selected on completed fit and validation trades. Held PF ${fmtPf(best.loPf)}. ${fitNote}`
-      : gate
-      ? `Gate min PF ${gate.minPf}, trail ${gate.trail}. Validation PF ${gate.valPf} on ${gate.valTrades} trades, hours ${gate.valWinHours}/${gate.valHours}. ${fitNote}`
-      : label === "FLAT"
-        ? "No lane or baseline qualified before the forward window."
-        : "No lane cleared the sequential windows above breakeven. The ungated baseline qualified on fit and validation.",
+        ? `Selected on completed fit and validation trades. Held PF ${fmtPf(best.loPf)}. ${fitNote}`
+        : gate
+          ? `Gate min PF ${gate.minPf}, trail ${gate.trail}. Validation PF ${gate.valPf} on ${gate.valTrades} trades, hours ${gate.valWinHours}/${gate.valHours}. ${fitNote}`
+          : label === "FLAT"
+            ? "No lane or baseline qualified before the forward window."
+            : "No lane cleared the sequential windows above breakeven. The ungated baseline qualified on fit and validation.",
     mode === "coordinated"
       ? `Forward book is the coordinated set: ${label}. Held PF ${fmtPf(best?.loPf ?? Number.NaN)}.`
       : label === "FLAT"
@@ -2836,7 +4291,13 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
     exec,
     gate,
     lanes: input.keepAll ? laneRows : top,
-    equity: equityCurve(bookTrades, m.t, fwdFromTs, toTs + intervalMin * 60_000, equity0),
+    equity: equityCurve(
+      bookTrades,
+      m.t,
+      fwdFromTs,
+      toTs + intervalMin * 60_000,
+      equity0,
+    ),
     hours: hourRows(bookTrades),
     stages: stages.slice(-36),
     fills,
@@ -2846,19 +4307,31 @@ function* scanSim(input: SimInput, scope?: SymbolPass): Generator<void, SimRepor
 }
 
 function* scanSymbols(input: SimInput): Generator<void, SimReport> {
-  if (input.entryPolicy !== "evidence" || !(input.symbolScoped ?? !input.historicalSelection)) {
+  if (
+    input.entryPolicy !== "evidence" ||
+    !(input.symbolScoped ?? !input.historicalSelection)
+  ) {
     return yield* scanSim(input);
   }
   checkSimTape(input);
   const scope: SymbolPass = {
-    market: buildMarket(input.bases, input.series), proposals: [], baseline: [], execIncoming: [], execPassed: [],
+    market: buildMarket(input.bases, input.series),
+    proposals: [],
+    baseline: [],
+    execIncoming: [],
+    execPassed: [],
   };
   let report: SimReport | undefined;
   const coverage: NonNullable<SimReport["symbolCoverage"]> = [];
   const endBySymbol: ExecReplay["end"][] = [];
   const lanes: SimLane[] = [];
   const excluded = new Set<string>();
-  let processed = 0, passed = 0, candidates = 0, insufficient = 0, belowPf = 0, incomingLanes = 0;
+  let processed = 0,
+    passed = 0,
+    candidates = 0,
+    insufficient = 0,
+    belowPf = 0,
+    incomingLanes = 0;
   for (const [index, base] of input.bases.entries()) {
     scope.market.focus = index;
     const before = scope.proposals.length;
@@ -2873,40 +4346,113 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
     incomingLanes += result.exec?.incomingLanes ?? 0;
     endBySymbol.push(result.exec?.end);
     lanes.push(...result.lanes);
-    coverage.push({ base, throughTs: result.toTs, lanes: result.processed, qualified: result.passed, candidates: scope.proposals.length - before,
-      execInputs: result.exec?.incoming.trades ?? 0, execPassed: result.exec?.passed.trades ?? 0, allocated: 0 });
+    coverage.push({
+      base,
+      throughTs: result.toTs,
+      lanes: result.processed,
+      qualified: result.passed,
+      candidates: scope.proposals.length - before,
+      execInputs: result.exec?.incoming.trades ?? 0,
+      execPassed: result.exec?.passed.trades ?? 0,
+      allocated: 0,
+    });
     yield;
   }
   const result = report!;
   const equity = input.equity ?? 10_000;
   const barMs = input.intervalMin * 60_000;
-  const { allocation, overlap } = allocateReplay(scope.proposals, input.bases.length, input.notional ?? 6000, input.maxConcurrent ?? 4);
-  const byExit = (a: ClosedTrade, b: ClosedTrade) => a.exitBar - b.exitBar || a.entryBar - b.entryBar;
+  const { allocation, overlap } = allocateReplay(
+    scope.proposals,
+    input.bases.length,
+    input.notional ?? 6000,
+    input.maxConcurrent ?? 4,
+  );
+  const byExit = (a: ClosedTrade, b: ClosedTrade) =>
+    a.exitBar - b.exitBar || a.entryBar - b.entryBar;
   const bookTrades = scope.proposals.sort(byExit);
   const stats = statsOf(bookTrades, equity);
   const firstHour = Math.floor(result.fwdFromTs / 3_600_000);
   const lastHour = Math.floor(result.toTs / 3_600_000);
-  const entryHours = Array.from({ length: lastHour - firstHour + 1 }, (_, index) => ({ hour: firstHour + index, orders: 0 }));
-  for (const trade of bookTrades) entryHours[Math.floor(scope.market.t[trade.entryBar]! / 3_600_000) - firstHour]!.orders++;
+  const entryHours = Array.from(
+    { length: lastHour - firstHour + 1 },
+    (_, index) => ({ hour: firstHour + index, orders: 0 }),
+  );
+  for (const trade of bookTrades)
+    entryHours[
+      Math.floor(scope.market.t[trade.entryBar]! / 3_600_000) - firstHour
+    ]!.orders++;
   for (const trade of bookTrades) coverage[trade.base]!.allocated++;
-  const book: SimReport["book"] = { ...stats, mode: bookTrades.length ? "coordinated" : "baseline",
-    label: bookTrades.length ? `${coverage.filter(row => row.allocated > 0).length} symbols allocated` : "FLAT" };
-  const fills = (input.keepAll ? bookTrades : bookTrades.slice(-40)).map(t => ({
-    entryTs: scope.market.t[t.entryBar]!, exitTs: scope.market.t[t.exitBar]!, base: input.bases[t.base]!, side: t.side,
-    net: round2(t.net), reason: t.reason, lane: t.lane, notional: t.notional, stopRate: t.stopRate, targetRate: t.targetRate,
-  }));
+  const book: SimReport["book"] = {
+    ...stats,
+    mode: bookTrades.length ? "coordinated" : "baseline",
+    label: bookTrades.length
+      ? `${coverage.filter((row) => row.allocated > 0).length} symbols allocated`
+      : "FLAT",
+  };
+  const fills = (input.keepAll ? bookTrades : bookTrades.slice(-40)).map(
+    (t) => ({
+      entryTs: scope.market.t[t.entryBar]!,
+      exitTs: scope.market.t[t.exitBar]!,
+      base: input.bases[t.base]!,
+      side: t.side,
+      net: round2(t.net),
+      reason: t.reason,
+      lane: t.lane,
+      notional: t.notional,
+      stopRate: t.stopRate,
+      targetRate: t.targetRate,
+    }),
+  );
   return {
-    ...result, book, coordinated: bookTrades.length ? stats : null, candidates, passed, processed, excludedProfiles: [...excluded],
-    baseline: statsOf(scope.baseline.sort(byExit), equity), symbolCoverage: coverage,
-    exec: result.exec ? { ...result.exec, qualifiedLanes: passed, incomingLanes, insufficient, belowPf, overlap, allocation,
-      end: summarizeEnd(result.exec.end?.short ?? 0, endBySymbol),
-      incoming: statsOf(scope.execIncoming.sort(byExit), equity), passed: statsOf(scope.execPassed.sort(byExit), equity) } : undefined,
-    equity: equityCurve(bookTrades, scope.market.t, result.fwdFromTs, result.toTs + barMs, equity),
-    hours: hourRows(bookTrades), entryHours, fills, stages: [], gate: null,
-    lanes: input.keepAll ? lanes : lanes.sort((a, b) => b.fwdTrades - a.fwdTrades || b.preTrades - a.preTrades).slice(0, 16),
+    ...result,
+    book,
+    coordinated: bookTrades.length ? stats : null,
+    candidates,
+    passed,
+    processed,
+    excludedProfiles: [...excluded],
+    baseline: statsOf(scope.baseline.sort(byExit), equity),
+    symbolCoverage: coverage,
+    exec: result.exec
+      ? {
+          ...result.exec,
+          qualifiedLanes: passed,
+          incomingLanes,
+          insufficient,
+          belowPf,
+          overlap,
+          allocation,
+          end: summarizeEnd(result.exec.end?.short ?? 0, endBySymbol),
+          incoming: statsOf(scope.execIncoming.sort(byExit), equity),
+          passed: statsOf(scope.execPassed.sort(byExit), equity),
+        }
+      : undefined,
+    equity: equityCurve(
+      bookTrades,
+      scope.market.t,
+      result.fwdFromTs,
+      result.toTs + barMs,
+      equity,
+    ),
+    hours: hourRows(bookTrades),
+    entryHours,
+    fills,
+    stages: [],
+    gate: null,
+    lanes: input.keepAll
+      ? lanes
+      : lanes
+          .sort(
+            (a, b) => b.fwdTrades - a.fwdTrades || b.preTrades - a.preTrades,
+          )
+          .slice(0, 16),
     notes: [
       `All ${coverage.length} symbols were walked through the final candle. Evidence belongs to one market, direction and exact config. Physical allocation runs once after all symbol candidates are collected.`,
-      ...result.notes.filter(note => /^(Physical allocation|Replay holds|Booked round-trip|Stage Last-N)/.test(note)),
+      ...result.notes.filter((note) =>
+        /^(Physical allocation|Replay holds|Booked round-trip|Stage Last-N)/.test(
+          note,
+        ),
+      ),
     ],
     headline: `${coverage.length}/${input.bases.length} symbols processed · ${stats.trades} trades · PF ${fmtPf(stats.pf)} · ${money(stats.net)}`,
   };

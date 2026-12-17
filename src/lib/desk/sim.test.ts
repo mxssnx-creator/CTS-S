@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allocateReplay, barExit, buildMarket, precomputePosCounts, profitFactor, runMtfPack, runSim, type Candle } from "./sim.ts";
+import {
+  allocateReplay,
+  barExit,
+  buildMarket,
+  precomputePosCounts,
+  profitFactor,
+  runMtfPack,
+  runSim,
+  type Candle,
+} from "./sim.ts";
 import { resampleCandles } from "./indications.ts";
 
 test("profit factor", () => {
@@ -12,17 +21,45 @@ test("profit factor", () => {
 });
 
 test("physical allocation coalesces exact aliases and counts each rejected proposal once", () => {
-  const proposal = (base: number, entryBar: number, lane: string, config: string, notional: number) => ({
-    base, entryBar, lane, config, notional, exitBar: entryBar + 2, side: "long" as const, net: 5, hour: 0,
-    reason: "tp", stopRate: 0.01, targetRate: 0.015,
+  const proposal = (
+    base: number,
+    entryBar: number,
+    lane: string,
+    config: string,
+    notional: number,
+  ) => ({
+    base,
+    entryBar,
+    lane,
+    config,
+    notional,
+    exitBar: entryBar + 2,
+    side: "long" as const,
+    net: 5,
+    hour: 0,
+    reason: "tp",
+    stopRate: 0.01,
+    targetRate: 0.015,
   });
-  const trades = [proposal(0, 0, "base", "same", 100), proposal(0, 0, "axis", "same", 100),
-    proposal(0, 0, "different", "different", 100), proposal(1, 0, "larger", "sized", 150),
-    proposal(1, 1, "fits", "fits", 90), proposal(2, 1, "third", "third", 5),
-    proposal(0, 2, "same bar exit", "same", 20), proposal(0, 3, "after exit", "same", 20)];
+  const trades = [
+    proposal(0, 0, "base", "same", 100),
+    proposal(0, 0, "axis", "same", 100),
+    proposal(0, 0, "different", "different", 100),
+    proposal(1, 0, "larger", "sized", 150),
+    proposal(1, 1, "fits", "fits", 90),
+    proposal(2, 1, "third", "third", 5),
+    proposal(0, 2, "same bar exit", "same", 20),
+    proposal(0, 3, "after exit", "same", 20),
+  ];
   const result = allocateReplay(trades, 3, 200, 2);
-  assert.deepEqual(result, { overlap: 5, allocation: { duplicate: 1, occupied: 2, concurrent: 1, notional: 1 } });
-  assert.deepEqual(trades.map(trade => trade.lane), ["axis", "fits", "after exit"]);
+  assert.deepEqual(result, {
+    overlap: 5,
+    allocation: { duplicate: 1, occupied: 2, concurrent: 1, notional: 1 },
+  });
+  assert.deepEqual(
+    trades.map((trade) => trade.lane),
+    ["axis", "fits", "after exit"],
+  );
 });
 
 test("stop is filled when a bar hits both sides", () => {
@@ -57,7 +94,11 @@ test("pre-history features do not read the future", () => {
   assert.equal(a.atr[0]![119], b.atr[0]![119]);
   const past = series.map((row) => row.map((bar) => ({ ...bar })));
   const bumped = past[0]![90]!.c * 1.5;
-  past[0]![90] = { ...past[0]![90]!, c: bumped, h: Math.max(past[0]![90]!.h, bumped) };
+  past[0]![90] = {
+    ...past[0]![90]!,
+    c: bumped,
+    h: Math.max(past[0]![90]!.h, bumped),
+  };
   const c = buildMarket(["BTC", "ETH"], past);
   assert.notEqual(a.atr[0]![119], c.atr[0]![119]);
 });
@@ -65,7 +106,9 @@ test("pre-history features do not read the future", () => {
 test("an uptrend forward book is green after costs", () => {
   const n = 700;
   const bases = ["BTC", "ETH", "SOL", "DOGE"];
-  const series = bases.map((_, i) => walk(n, 0.002 * (1 + i * 0.04), 100 + i * 20));
+  const series = bases.map((_, i) =>
+    walk(n, 0.002 * (1 + i * 0.04), 100 + i * 20),
+  );
   const report = runSim({ bases, series, intervalMin: 30, forwardDays: 4 });
   assert.ok(report.baseline.trades > 0, "baseline traded");
   assert.ok(report.baseline.net > 0, `baseline ${report.baseline.net}`);
@@ -74,14 +117,23 @@ test("an uptrend forward book is green after costs", () => {
   assert.equal(report.bars, n);
   assert.ok(report.stages.every((s) => s.ts >= report.fwdFromTs));
   assert.equal(report.lanes.length > 0, true);
-  assert.ok(report.processed >= 8 * 3 * 3 * 3 * 3, `processed ${report.processed}`);
-  assert.ok(report.lanes.some((l) => l.type === "sqz" || l.type === "rel" || report.processed > 600));
+  assert.ok(
+    report.processed >= 8 * 3 * 3 * 3 * 3,
+    `processed ${report.processed}`,
+  );
+  assert.ok(
+    report.lanes.some(
+      (l) => l.type === "sqz" || l.type === "rel" || report.processed > 600,
+    ),
+  );
 });
 
 test("a longer drift stays green and a chop tape is not forced", () => {
   const n = 1100;
   const bases = ["BTC", "ETH", "SOL", "DOGE", "XRP", "SUI"];
-  const drift = bases.map((_, i) => noisy(n, 0.0011 * (1 + i * 0.03), 80 + i * 10, 0.003, i + 3));
+  const drift = bases.map((_, i) =>
+    noisy(n, 0.0011 * (1 + i * 0.03), 80 + i * 10, 0.003, i + 3),
+  );
   const up = runSim({ bases, series: drift, intervalMin: 30, forwardDays: 5 });
   assert.ok(up.book.trades >= 8, up.headline);
   assert.ok(up.book.net > 0, up.headline);
@@ -95,7 +147,9 @@ test("1, 5, 15 and 30 minute packs keep a profit factor above neutral on a drift
   const bases = ["BTC", "ETH", "SOL", "DOGE"];
   const nLong = 10_000;
   const n = 3200;
-  const full = bases.map((_, i) => noisy(nLong, 0.00045 * (1 + i * 0.02), 100 + i, 0.00015, i + 9, 60_000));
+  const full = bases.map((_, i) =>
+    noisy(nLong, 0.00045 * (1 + i * 0.02), 100 + i, 0.00015, i + 9, 60_000),
+  );
   const inputOf = (rows: Candle[][]) => ({
     bases,
     series: rows.map((bar) => bar.slice(bar.length - n)),
@@ -103,14 +157,26 @@ test("1, 5, 15 and 30 minute packs keep a profit factor above neutral on a drift
     forwardDays: 1,
     minDistMult: 1.5,
     longFrames: [
-      { intervalMin: 15, bases, series: rows.map((bar) => resampleCandles(bar, 1, 15)) },
-      { intervalMin: 30, bases, series: rows.map((bar) => resampleCandles(bar, 1, 30)) },
+      {
+        intervalMin: 15,
+        bases,
+        series: rows.map((bar) => resampleCandles(bar, 1, 15)),
+      },
+      {
+        intervalMin: 30,
+        bases,
+        series: rows.map((bar) => resampleCandles(bar, 1, 30)),
+      },
     ],
   });
   const pack = runMtfPack(inputOf(full));
-  const pre = (frame: number) => pack.preMs.find((row) => row.frame === frame)?.ms ?? 0;
+  const pre = (frame: number) =>
+    pack.preMs.find((row) => row.frame === frame)?.ms ?? 0;
   assert.ok(pack.frames.includes(1) && pack.frames.includes(30), pack.note);
-  assert.ok(pre(1) > 0 && pre(15) >= pre(1) * 2.7 && pre(30) >= pre(1) * 2.7, pack.note);
+  assert.ok(
+    pre(1) > 0 && pre(15) >= pre(1) * 2.7 && pre(30) >= pre(1) * 2.7,
+    pack.note,
+  );
   assert.ok(pack.n >= 6, pack.note);
   assert.ok(pack.net > 0, pack.note);
   assert.ok(pack.pf >= 1.2, pack.note);
@@ -124,8 +190,14 @@ test("1, 5, 15 and 30 minute packs keep a profit factor above neutral on a drift
     }
   }
   const again = runMtfPack(inputOf(crashed));
-  assert.equal(again.label, pack.label, "forward prices must not change which lane was selected");
-  const chop = bases.map((_, i) => noisy(nLong, 0, 40 + i, 0.004, 40 + i, 60_000));
+  assert.equal(
+    again.label,
+    pack.label,
+    "forward prices must not change which lane was selected",
+  );
+  const chop = bases.map((_, i) =>
+    noisy(nLong, 0, 40 + i, 0.004, 40 + i, 60_000),
+  );
   const flat = runMtfPack(inputOf(chop));
   assert.ok(flat.net >= 0, flat.note);
 });
@@ -133,7 +205,14 @@ function walk(n: number, step: number, start: number): Candle[] {
   return noisy(n, step, start, 0, 1);
 }
 
-function noisy(n: number, step: number, start: number, wobble: number, seed: number, barMs = 30 * 60 * 1000): Candle[] {
+function noisy(
+  n: number,
+  step: number,
+  start: number,
+  wobble: number,
+  seed: number,
+  barMs = 30 * 60 * 1000,
+): Candle[] {
   const out: Candle[] = [];
   let px = start;
   let s = seed + 1;
@@ -145,7 +224,13 @@ function noisy(n: number, step: number, start: number, wobble: number, seed: num
     px *= 1 + step + noise;
     const c = px;
     const w = Math.abs(c - o) * 0.2;
-    out.push({ t: t0 + i * barMs, o, h: Math.max(o, c) + w, l: Math.min(o, c) - w, c });
+    out.push({
+      t: t0 + i * barMs,
+      o,
+      h: Math.max(o, c) + w,
+      l: Math.min(o, c) - w,
+      c,
+    });
   }
   return out;
 }
@@ -153,21 +238,48 @@ function noisy(n: number, step: number, start: number, wobble: number, seed: num
 test("selection and sizing use pre-history, while hourly output uses dated exits", async () => {
   const bases = ["BTC", "ETH", "SOL", "DOGE"];
   const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
-  const options = { bases, series, intervalMin: 30, forwardDays: 5, maxStopRate: 0.02, keepAll: true };
+  const options = {
+    bases,
+    series,
+    intervalMin: 30,
+    forwardDays: 5,
+    maxStopRate: 0.02,
+    keepAll: true,
+  };
   const clean = runSim(options);
   const fwd = series[0]!.findIndex((bar) => bar.t === clean.fwdFromTs);
   assert.equal(720 - fwd, 240);
-  const perturbed = series.map((row) => row.map((bar, i) => {
-    return i < fwd ? bar : { ...bar, o: bar.o * 0.5, h: bar.h * 0.5, l: bar.l * 0.5, c: bar.c * 0.5 };
-  }));
+  const perturbed = series.map((row) =>
+    row.map((bar, i) => {
+      return i < fwd
+        ? bar
+        : {
+            ...bar,
+            o: bar.o * 0.5,
+            h: bar.h * 0.5,
+            l: bar.l * 0.5,
+            c: bar.c * 0.5,
+          };
+    }),
+  );
   const stressed = runSim({ ...options, series: perturbed });
   assert.equal(stressed.book.label, clean.book.label);
   assert.deepEqual(stressed.gate, clean.gate);
   assert.ok(clean.fills.length > 0);
   assert.ok(clean.fills.every((fill) => fill.stopRate! <= 0.02));
-  assert.deepEqual(clean.hours.map(({ hour }) => hour), [...new Set(clean.fills.map((fill) => Math.floor(fill.exitTs / 3_600_000)))]);
+  assert.deepEqual(
+    clean.hours.map(({ hour }) => hour),
+    [
+      ...new Set(
+        clean.fills.map((fill) => Math.floor(fill.exitTs / 3_600_000)),
+      ),
+    ],
+  );
   const { runSimAsync } = await import("./sim.ts");
-  const [asyncClean, asyncStressed] = await Promise.all([runSimAsync(options), runSimAsync({ ...options, series: perturbed })]);
+  const [asyncClean, asyncStressed] = await Promise.all([
+    runSimAsync(options),
+    runSimAsync({ ...options, series: perturbed }),
+  ]);
   assert.deepEqual(asyncClean, clean);
   assert.deepEqual(asyncStressed, stressed);
 });
@@ -175,16 +287,29 @@ test("selection and sizing use pre-history, while hourly output uses dated exits
 test("incomplete or misaligned candle tapes fail explicitly", () => {
   const bases = ["BTC", "ETH"];
   const series = bases.map(() => walk(700, 0.002, 100));
-  assert.throws(() => runSim({ bases, series: [series[0]!, series[1]!.slice(1)], intervalMin: 30 }), /aligned candles/);
-  assert.throws(() => runSim({ bases, series, intervalMin: 30, forwardDays: 20 }), /Not enough/);
+  assert.throws(
+    () =>
+      runSim({
+        bases,
+        series: [series[0]!, series[1]!.slice(1)],
+        intervalMin: 30,
+      }),
+    /aligned candles/,
+  );
+  assert.throws(
+    () => runSim({ bases, series, intervalMin: 30, forwardDays: 20 }),
+    /Not enough/,
+  );
 });
-
 
 test("evidence mode stays flat when no position qualifies, even if the reference trades", () => {
   const bases = ["BTC", "ETH", "SOL", "DOGE"];
   const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
   const report = runSim({
-    bases, series, intervalMin: 30, entryPolicy: "evidence",
+    bases,
+    series,
+    intervalMin: 30,
+    entryPolicy: "evidence",
     evidence: { history: 16, last: 8, minPf: 100, lastPf: 100 },
   });
   assert.ok(report.baseline.trades > 0);
@@ -193,86 +318,180 @@ test("evidence mode stays flat when no position qualifies, even if the reference
   assert.equal(report.passed, 0);
 });
 
-
 test("evidence mode accounts for every lane and excludes 60-minute execution", () => {
   const bases = ["BTC", "ETH", "SOL", "DOGE"];
   const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
-  assert.throws(() => runSim({ bases, series, intervalMin: 60 }), /60-minute execution is disabled/);
-  const report = runSim({ bases, series, intervalMin: 30, entryPolicy: "evidence", keepAll: true });
+  assert.throws(
+    () => runSim({ bases, series, intervalMin: 60 }),
+    /60-minute execution is disabled/,
+  );
+  const report = runSim({
+    bases,
+    series,
+    intervalMin: 30,
+    entryPolicy: "evidence",
+    keepAll: true,
+  });
   assert.equal(report.lanes.length, report.processed);
   assert.ok(report.lanes.every((lane) => lane.block));
-  assert.deepEqual([...new Set(report.lanes.map(lane => lane.block?.baseShortN))].sort(), [12, 6, 9]);
-  const laneCounts = [6, 9, 12].map(n => report.lanes.filter(lane => lane.id.endsWith(`B-S${n}`)).length);
+  assert.deepEqual(
+    [...new Set(report.lanes.map((lane) => lane.block?.baseShortN))].sort(),
+    [12, 6, 9],
+  );
+  const laneCounts = [6, 9, 12].map(
+    (n) => report.lanes.filter((lane) => lane.id.endsWith(`B-S${n}`)).length,
+  );
   assert.deepEqual(laneCounts, Array(3).fill(report.processed / 3));
-  assert.ok(report.lanes.every(lane => !lane.id.includes("-both-")));
-  assert.equal(report.lanes.filter((lane) => lane.block?.qualified).length, report.passed);
+  assert.ok(report.lanes.every((lane) => !lane.id.includes("-both-")));
+  assert.equal(
+    report.lanes.filter((lane) => lane.block?.qualified).length,
+    report.passed,
+  );
 });
-
 
 test("automatic hold creates distinct lane variants and a one-bar cap closes on the entry bar", () => {
   const bases = ["BTC", "ETH", "SOL", "DOGE"];
   const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
-  const options = { bases, series, intervalMin: 30, forwardDays: 5, maxStopRate: 0.02, keepAll: true };
+  const options = {
+    bases,
+    series,
+    intervalMin: 30,
+    forwardDays: 5,
+    maxStopRate: 0.02,
+    keepAll: true,
+  };
   const report = runSim({ ...options, autoHold: true, maxHoldBars: 1 });
-  assert.equal(new Set(report.lanes.map(lane => lane.id)).size, report.processed);
-  assert.ok(report.lanes.some(lane => lane.id.includes("-h2")));
-  assert.ok(report.fills.some(fill => fill.reason === "time"));
-  assert.ok(report.fills.every(fill => fill.entryTs === fill.exitTs));
+  assert.equal(
+    new Set(report.lanes.map((lane) => lane.id)).size,
+    report.processed,
+  );
+  assert.ok(report.lanes.some((lane) => lane.id.includes("-h2")));
+  assert.ok(report.fills.some((fill) => fill.reason === "time"));
+  assert.ok(report.fills.every((fill) => fill.entryTs === fill.exitTs));
+  const bounded = runSim({
+    ...options,
+    autoMaxHold: true,
+    holdMin: 6,
+    maxHoldMin: 30,
+  });
+  assert.ok(bounded.fills.length > 0);
+  assert.ok(
+    bounded.fills.every((fill) => fill.exitTs - fill.entryTs <= 30 * 60_000),
+  );
 });
-
 
 test("chronological Exec validation keeps Block evidence independent and ignores later fills", async () => {
   const { replayExecStage } = await import("./sim.ts");
   const rule = { history: 4, last: 4, minPf: 1.15, lastPf: 1.15 };
   const trades = Array.from({ length: 200 }, (_, i) => ({
-    entryBar: 2 * i, exitBar: 2 * i + 1, base: 0,
-    side: i % 2 === 0 ? "long" as const : "short" as const,
-    net: i % 2 === 0 ? (i % 4 === 0 ? 3 : -1) : (i % 4 === 1 ? -3 : 1),
-    hour: i, reason: "time", stopRate: 0.01, targetRate: 0.02,
+    entryBar: 2 * i,
+    exitBar: 2 * i + 1,
+    base: 0,
+    side: i % 2 === 0 ? ("long" as const) : ("short" as const),
+    net: i % 2 === 0 ? (i % 4 === 0 ? 3 : -1) : i % 4 === 1 ? -3 : 1,
+    hour: i,
+    reason: "time",
+    stopRate: 0.01,
+    targetRate: 0.02,
   }));
-  const prefix = replayExecStage({ trades: trades.slice(0, 120), posCounts: [] }, rule, 0, 0, true, 4);
+  const prefix = replayExecStage(
+    { trades: trades.slice(0, 120), posCounts: [] },
+    rule,
+    0,
+    0,
+    true,
+    4,
+  );
   const full = replayExecStage({ trades, posCounts: [] }, rule, 0, 0, true, 4);
   assert.ok(prefix.passed.length > 10);
-  assert.ok(full.passed.every(trade => trade.side === "long"));
-  assert.deepEqual(full.passed.filter(trade => trade.exitBar < 240), prefix.passed);
-  assert.equal(full.incoming.length, full.passed.length + full.insufficient + full.belowPf);
+  assert.ok(full.passed.every((trade) => trade.side === "long"));
+  assert.deepEqual(
+    full.passed.filter((trade) => trade.exitBar < 240),
+    prefix.passed,
+  );
+  assert.equal(
+    full.incoming.length,
+    full.passed.length + full.insufficient + full.belowPf,
+  );
   for (const stage of ["base", "main", "real", "exec"] as const) {
     for (let last = 0; last <= 5; last++) {
-      const result = replayExecStage({ trades, posCounts: [] }, rule, 0, 0, true, 0, {
-        base: 0, main: 0, real: 0, exec: 0, [stage]: last,
-      });
+      const result = replayExecStage(
+        { trades, posCounts: [] },
+        rule,
+        0,
+        0,
+        true,
+        0,
+        {
+          base: 0,
+          main: 0,
+          real: 0,
+          exec: 0,
+          [stage]: last,
+        },
+      );
       const { base, main, real } = result.stageCounts;
       assert.ok(base >= main && main >= real && real >= result.passed.length);
-      assert.ok(result.passed.every(trade => trade.side === "long"));
-      assert.equal(result.incoming.length, result.passed.length + result.insufficient + result.belowPf);
+      assert.ok(result.passed.every((trade) => trade.side === "long"));
+      assert.equal(
+        result.incoming.length,
+        result.passed.length + result.insufficient + result.belowPf,
+      );
     }
   }
 });
 
 test("Stage windows spawn exact children and Axis cannot change their admissions", async () => {
-  const { coordinateAxis, AXIS_PREVIOUS, liveStageEvidence } = await import("./progression.ts");
-  const { stageGrid, stageProgress, NEGATIVE_LAST_NS } = await import("./stage-tree.ts");
+  const { coordinateAxis, AXIS_PREVIOUS, liveStageEvidence } =
+    await import("./progression.ts");
+  const { stageGrid, stageProgress, NEGATIVE_LAST_NS } =
+    await import("./stage-tree.ts");
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const last = { base: 0, main: 0, real: 0, exec: 0 };
-  const parent = Array.from({ length: 80 }, (_, i) => ({ index: i, net: i % 2 ? -1 : 2 }));
+  const parent = Array.from({ length: 80 }, (_, i) => ({
+    index: i,
+    net: i % 2 ? -1 : 2,
+  }));
   const grid = stageGrid([6], [16], last);
   grid.main.short = [0, 4];
   grid.main.last = NEGATIVE_LAST_NS;
-  const lanes = new Map<string, { parentKey: string; rows: Readonly<typeof parent> }>();
-  const report = stageProgress(parent, "BTC:long:cfg-A", rule, grid, { include: () => true,
-    visit: lane => { if (lane.rows.length) lanes.set(lane.key, lane); } });
+  const lanes = new Map<
+    string,
+    { parentKey: string; rows: Readonly<typeof parent> }
+  >();
+  const report = stageProgress(parent, "BTC:long:cfg-A", rule, grid, {
+    include: () => true,
+    visit: (lane) => {
+      if (lane.rows.length) lanes.set(lane.key, lane);
+    },
+  });
   assert.equal(report.evaluated.main, 12);
   for (const [key, lane] of lanes) {
     if (lane.parentKey === "BTC:long:cfg-A") continue;
-    assert.ok(lane.rows.every(row => lanes.get(lane.parentKey)?.rows.includes(row)), key);
+    assert.ok(
+      lane.rows.every((row) => lanes.get(lane.parentKey)?.rows.includes(row)),
+      key,
+    );
   }
-  const eligible = [...lanes.entries()].find(([key]) => key.endsWith("/exec:0:20:0"))!;
+  const eligible = [...lanes.entries()].find(([key]) =>
+    key.endsWith("/exec:0:20:0"),
+  )!;
   const before = eligible[1].rows.slice();
-  assert.ok(coordinateAxis(eligible[1].rows, eligible[0], rule, AXIS_PREVIOUS).some(row => row.prev === 4));
+  assert.ok(
+    coordinateAxis(eligible[1].rows, eligible[0], rule, AXIS_PREVIOUS).some(
+      (row) => row.prev === 4,
+    ),
+  );
   assert.deepEqual(eligible[1].rows, before);
   const fixed = stageGrid([6], [16], last);
-  const qualifies = (n: number) => liveStageEvidence(parent.slice(0, n).map(row => row.net), "BTC:long:cfg-A",
-    rule, 1.15, fixed).some(stage => stage.stage === "exec" && stage.eligible);
+  const qualifies = (n: number) =>
+    liveStageEvidence(
+      parent.slice(0, n).map((row) => row.net),
+      "BTC:long:cfg-A",
+      rule,
+      1.15,
+      fixed,
+    ).some((stage) => stage.stage === "exec" && stage.eligible);
   assert.equal(qualifies(61), false);
   assert.equal(qualifies(62), true);
 });
@@ -280,16 +499,45 @@ test("Stage windows spawn exact children and Axis cannot change their admissions
 test("Block Counts have scoped keys and only their own mature history can replace the matching parent", async () => {
   const { evaluateBlockCounts } = await import("./progression.ts");
   const normal = [3, -1, 3, -1, 3, -1];
-  const own = new Map<number, number[]>([[2, [-4, -4, 1, -4, 1]], [3, [8, 8, 8, -1, 8]]]);
+  const own = new Map<number, number[]>([
+    [2, [-4, -4, 1, -4, 1]],
+    [3, [8, 8, 8, -1, 8]],
+  ]);
   const active = new Set([4]);
   const paused = new Set([5]);
-  const states = evaluateBlockCounts("BTC:long:normal-config", normal, own, active, paused, 1.15);
-  assert.deepEqual(states.map(row => row.state), ["qualified", "min-pf", "qualified", "active", "paused", "qualified"]);
-  assert.deepEqual(states.map(row => row.source), ["parent", "own", "own", "parent", "parent", "parent"]);
+  const states = evaluateBlockCounts(
+    "BTC:long:normal-config",
+    normal,
+    own,
+    active,
+    paused,
+    1.15,
+  );
+  assert.deepEqual(
+    states.map((row) => row.state),
+    ["qualified", "min-pf", "qualified", "active", "paused", "qualified"],
+  );
+  assert.deepEqual(
+    states.map((row) => row.source),
+    ["parent", "own", "own", "parent", "parent", "parent"],
+  );
   assert.equal(states[1]!.minPf, 3);
-  assert.equal(new Set(states.map(row => row.key)).size, 6);
-  assert.equal(evaluateBlockCounts("BTC:short:normal-config", [], new Map(), new Set(), new Set(), 1.15)
-    .every(row => row.state === "insufficient" && states.every(other => other.key !== row.key)), true);
+  assert.equal(new Set(states.map((row) => row.key)).size, 6);
+  assert.equal(
+    evaluateBlockCounts(
+      "BTC:short:normal-config",
+      [],
+      new Map(),
+      new Set(),
+      new Set(),
+      1.15,
+    ).every(
+      (row) =>
+        row.state === "insufficient" &&
+        states.every((other) => other.key !== row.key),
+    ),
+    true,
+  );
 });
 
 test("Exec Short uses twenty closes before its separate negative Last window", async () => {
@@ -297,11 +545,18 @@ test("Exec Short uses twenty closes before its separate negative Last window", a
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const last = { base: 0, main: 0, real: 0, exec: 1 };
   const grid = stageGrid([0], [0], last);
-  const rows = [...Array.from({ length: 20 }, (_, i) => i % 2 ? -1 : 2), -40, 999].map(net => ({ net }));
+  const rows = [
+    ...Array.from({ length: 20 }, (_, i) => (i % 2 ? -1 : 2)),
+    -40,
+    999,
+  ].map((net) => ({ net }));
   const exec: number[] = [];
-  stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
-    if (lane.stage === "exec") exec.push(...lane.rows.map(row => row.net));
-  } });
+  stageProgress(rows, "exact", rule, grid, {
+    include: () => true,
+    visit: (lane) => {
+      if (lane.stage === "exec") exec.push(...lane.rows.map((row) => row.net));
+    },
+  });
   assert.deepEqual(exec, [999]);
 });
 
@@ -310,59 +565,118 @@ test("stage lineage retains unknown positions and resumes once the exact decisio
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const last = { base: 0, main: 0, real: 0, exec: 0 };
   const grid = stageGrid([0], [0], last);
-  const rows = [NaN, ...Array.from({ length: 21 }, (_, i) => i % 2 ? -1 : 3)].map((net, index) => ({ net, index }));
+  const rows = [
+    NaN,
+    ...Array.from({ length: 21 }, (_, i) => (i % 2 ? -1 : 3)),
+  ].map((net, index) => ({ net, index }));
   const exec: number[] = [];
-  stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
-    if (lane.stage === "exec") exec.push(...lane.rows.map(row => row.index));
-  } });
+  stageProgress(rows, "exact", rule, grid, {
+    include: () => true,
+    visit: (lane) => {
+      if (lane.stage === "exec")
+        exec.push(...lane.rows.map((row) => row.index));
+    },
+  });
   assert.deepEqual(exec, [21]);
 });
 
 test("Exec defaults to Short 20 and research Short lengths remain independent of Last", async () => {
-  const { NEGATIVE_LAST_NS, stageGrid, stageProgress } = await import("./stage-tree.ts");
+  const { NEGATIVE_LAST_NS, stageGrid, stageProgress } =
+    await import("./stage-tree.ts");
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const last = { base: 0, main: 0, real: 0, exec: 0 };
   const grid = stageGrid([0], [0], last);
-  assert.deepEqual(stageGrid().exec, { long: [0], short: [20], last: NEGATIVE_LAST_NS });
+  assert.deepEqual(stageGrid().exec, {
+    long: [0],
+    short: [20],
+    last: NEGATIVE_LAST_NS,
+  });
   const shortWindows = [20, 25, 30, 35, 40];
   grid.exec.short = shortWindows;
   grid.exec.last = NEGATIVE_LAST_NS;
-  const rows = Array.from({ length: 60 }, (_, i) => ({ index: i, net: i % 2 ? -1 : 3 }));
+  const rows = Array.from({ length: 60 }, (_, i) => ({
+    index: i,
+    net: i % 2 ? -1 : 3,
+  }));
   const exec = new Map<string, number[]>();
-  const result = stageProgress(rows, "exact", rule, grid, { include: () => true, visit: lane => {
-    if (lane.stage === "exec") exec.set(`${lane.window.short}/${lane.window.last}`, lane.rows.map(row => row.index));
-  } });
+  const result = stageProgress(rows, "exact", rule, grid, {
+    include: () => true,
+    visit: (lane) => {
+      if (lane.stage === "exec")
+        exec.set(
+          `${lane.window.short}/${lane.window.last}`,
+          lane.rows.map((row) => row.index),
+        );
+    },
+  });
   assert.equal(result.evaluated.exec, 30);
-  for (const short of shortWindows) for (const last of NEGATIVE_LAST_NS) {
-    const actual = exec.get(`${short}/${last}`)!;
-    assert.ok(actual.every(index => index >= short + last));
-    if (last === 0) assert.equal(actual[0], short);
-    const isolated = new Map<string, number[]>();
-    const individual = { ...grid, exec: { ...grid.exec, short: [short], last: [last] } };
-    stageProgress(rows, "exact", rule, individual, { include: () => true, visit: lane => {
-      if (lane.stage === "exec") isolated.set(`${short}/${last}`, lane.rows.map(row => row.index));
-    } });
-    assert.deepEqual(actual, isolated.get(`${short}/${last}`));
-  }
+  for (const short of shortWindows)
+    for (const last of NEGATIVE_LAST_NS) {
+      const actual = exec.get(`${short}/${last}`)!;
+      assert.ok(actual.every((index) => index >= short + last));
+      if (last === 0) assert.equal(actual[0], short);
+      const isolated = new Map<string, number[]>();
+      const individual = {
+        ...grid,
+        exec: { ...grid.exec, short: [short], last: [last] },
+      };
+      stageProgress(rows, "exact", rule, individual, {
+        include: () => true,
+        visit: (lane) => {
+          if (lane.stage === "exec")
+            isolated.set(
+              `${short}/${last}`,
+              lane.rows.map((row) => row.index),
+            );
+        },
+      });
+      assert.deepEqual(actual, isolated.get(`${short}/${last}`));
+    }
 });
 
 test("replay range identities carry independent position geometry and retain the research override", () => {
   const bases = ["BTC", "ETH", "SOL", "BNB"];
-  const series = bases.map((_, i) => walk(520, i === 0 ? 0.0004 : -0.0004, 100 + i));
-  const options = { bases, series, intervalMin: 30, forwardDays: 2, entryPolicy: "evidence" as const,
-    baseShortNs: [6], keepAll: true, crossProjectSignals: true,
-    positionRanges: ["Micro", "Minimal", "Short", "LowRange"] as const };
+  const series = bases.map((_, i) =>
+    walk(520, i === 0 ? 0.0004 : -0.0004, 100 + i),
+  );
+  const options = {
+    bases,
+    series,
+    intervalMin: 30,
+    forwardDays: 2,
+    entryPolicy: "evidence" as const,
+    baseShortNs: [6],
+    keepAll: true,
+    crossProjectSignals: true,
+    positionRanges: ["Micro", "Minimal", "Short", "LowRange"] as const,
+  };
   const filtered = runSim({ ...options, includeWeakConfigs: false });
   const expanded = runSim({ ...options, researchSignals: true });
-  assert.ok(filtered.excludedProfiles?.some(id => id.startsWith("cts-kn-momentum")));
-  assert.ok(expanded.lanes.some(lane => lane.type === "cts-kn-momentum"));
-  assert.ok(!filtered.lanes.some(lane => lane.type === "cts-kn-momentum"));
+  assert.ok(
+    filtered.excludedProfiles?.some((id) => id.startsWith("cts-kn-momentum")),
+  );
+  assert.ok(expanded.lanes.some((lane) => lane.type === "cts-kn-momentum"));
+  assert.ok(!filtered.lanes.some((lane) => lane.type === "cts-kn-momentum"));
   for (const range of options.positionRanges) {
-    const lanes = filtered.lanes.filter(lane => lane.range === range);
+    const lanes = filtered.lanes.filter((lane) => lane.range === range);
     assert.ok(lanes.length > 10);
-    for (const type of ["mom", "brk", "rev"]) assert.ok(expanded.lanes.some(lane => lane.range === range && lane.type === type));
-    assert.ok(expanded.lanes.some(lane => lane.range === range && lane.type === "cts-kn-momentum"));
-    assert.ok(lanes.every(lane => lane.block?.forwardEvaluated && lane.id.includes(range.toLowerCase())));
+    for (const type of ["mom", "brk", "rev"])
+      assert.ok(
+        expanded.lanes.some(
+          (lane) => lane.range === range && lane.type === type,
+        ),
+      );
+    assert.ok(
+      expanded.lanes.some(
+        (lane) => lane.range === range && lane.type === "cts-kn-momentum",
+      ),
+    );
+    assert.ok(
+      lanes.every(
+        (lane) =>
+          lane.block?.forwardEvaluated && lane.id.includes(range.toLowerCase()),
+      ),
+    );
   }
 });
 
@@ -371,58 +685,153 @@ test("default evidence allocation keeps all Last-N qualified directional configu
   const bases = ["BTC", "ETH", "SOL", "BNB"];
   const series = bases.map((_, i) => walk(720, 0.002, 100 + i));
   const grid = stageGrid([0], [0], { base: 0, main: 0, real: 0, exec: 0 });
-  const result = runSim({ bases, series, intervalMin: 30, forwardDays: 4, entryPolicy: "evidence",
-    stageWindows: grid, baseShortNs: [0], posNeed: 4, directionalBlock: true, keepAll: true });
+  const result = runSim({
+    bases,
+    series,
+    intervalMin: 30,
+    forwardDays: 4,
+    entryPolicy: "evidence",
+    stageWindows: grid,
+    baseShortNs: [0],
+    posNeed: 4,
+    directionalBlock: true,
+    keepAll: true,
+  });
   assert.ok(result.exec!.passed.trades > 0);
   assert.equal(result.excludedProfiles?.length, 0);
   for (const lane of result.lanes) {
-    assert.equal(lane.block?.qualified, Boolean(lane.block?.stageForwardStats?.exec.trades));
+    assert.equal(
+      lane.block?.qualified,
+      Boolean(lane.block?.stageForwardStats?.exec.trades),
+    );
     assert.equal(lane.block?.forwardEvaluated, true);
   }
-  assert.equal(result.passed, result.lanes.filter(lane => lane.block?.qualified).length);
+  assert.equal(
+    result.passed,
+    result.lanes.filter((lane) => lane.block?.qualified).length,
+  );
 });
 
 test("symbol replays finish every market and allocate exposure only after independent evidence", async () => {
   const { stageGrid } = await import("./stage-tree.ts");
   const bases = ["BTC", "ETH", "SOL", "BNB", "XRP"];
-  const series = bases.map((_, i) => walk(610, i === 4 ? 0 : .0015, 100 + i * 11));
+  const series = bases.map((_, i) =>
+    walk(610, i === 4 ? 0 : 0.0015, 100 + i * 11),
+  );
   const grid = stageGrid([0], [0], { base: 0, main: 0, real: 0, exec: 0 });
   const result = runSim({
-    bases, series, intervalMin: 30, forwardDays: 2, entryPolicy: "evidence", stageWindows: grid,
-    baseShortNs: [0], maxConcurrent: 2, keepAll: true,
+    bases,
+    series,
+    intervalMin: 30,
+    forwardDays: 2,
+    entryPolicy: "evidence",
+    stageWindows: grid,
+    baseShortNs: [0],
+    maxConcurrent: 2,
+    keepAll: true,
   });
   const coverage = result.symbolCoverage!;
-  assert.deepEqual(coverage.map(row => row.base), bases);
-  assert.ok(coverage.every(row => row.throughTs === result.toTs));
-  assert.ok(coverage.every(row => row.lanes === coverage[0]!.lanes && row.lanes > 0));
-  assert.equal(coverage.reduce((sum, row) => sum + row.lanes, 0), result.processed);
-  assert.equal(coverage.reduce((sum, row) => sum + row.execPassed, 0), result.exec!.passed.trades);
-  assert.equal(coverage.reduce((sum, row) => sum + row.allocated, 0), result.book.trades);
+  assert.deepEqual(
+    coverage.map((row) => row.base),
+    bases,
+  );
+  assert.ok(coverage.every((row) => row.throughTs === result.toTs));
+  assert.ok(
+    coverage.every((row) => row.lanes === coverage[0]!.lanes && row.lanes > 0),
+  );
+  assert.equal(
+    coverage.reduce((sum, row) => sum + row.lanes, 0),
+    result.processed,
+  );
+  assert.equal(
+    coverage.reduce((sum, row) => sum + row.execPassed, 0),
+    result.exec!.passed.trades,
+  );
+  assert.equal(
+    coverage.reduce((sum, row) => sum + row.allocated, 0),
+    result.book.trades,
+  );
   assert.equal(result.entryHours!.length, 48);
-  assert.equal(result.entryHours!.reduce((sum, row) => sum + row.orders, 0), result.book.trades);
+  assert.equal(
+    result.entryHours!.reduce((sum, row) => sum + row.orders, 0),
+    result.book.trades,
+  );
   assert.ok(result.fills.length > 0);
-  assert.ok(result.fills.every(row => row.lane?.includes(row.base)));
+  assert.ok(result.fills.every((row) => row.lane?.includes(row.base)));
   for (const trade of result.fills) {
-    const alive = result.fills.filter(row => row.entryTs <= trade.entryTs && row.exitTs >= trade.entryTs);
+    const alive = result.fills.filter(
+      (row) => row.entryTs <= trade.entryTs && row.exitTs >= trade.entryTs,
+    );
     assert.ok(alive.length <= 2);
-    assert.equal(new Set(alive.map(row => row.base)).size, alive.length);
+    assert.equal(new Set(alive.map((row) => row.base)).size, alive.length);
   }
-  assert.throws(() => runSim({ bases: ["BTC","BTC"], series: series.slice(0,2), intervalMin: 30,
-    entryPolicy: "evidence" }), /unique symbols/);
+  assert.throws(
+    () =>
+      runSim({
+        bases: ["BTC", "BTC"],
+        series: series.slice(0, 2),
+        intervalMin: 30,
+        entryPolicy: "evidence",
+      }),
+    /unique symbols/,
+  );
 });
 
 test("post-Base admission filters Main without changing Base evidence", async () => {
   const { stageGrid, stageProgress } = await import("./stage-tree.ts");
-  const rows = [1, 2, 3].map(net => ({ net }));
+  const rows = [1, 2, 3].map((net) => ({ net }));
   const rule = { history: 16, last: 12, minPf: 1.25, lastPf: 1.15 };
   const grid = stageGrid([0], [0], { base: 0, main: 0, real: 0, exec: 0 });
   const result = new Map<string, number[]>();
   stageProgress(rows, "exact", rule, grid, {
     include: () => true,
-    allowAfterBase: index => index === 1,
-    visit: lane => result.set(lane.stage, lane.rows.map(row => row.net)),
+    allowAfterBase: (index) => index === 1,
+    visit: (lane) =>
+      result.set(
+        lane.stage,
+        lane.rows.map((row) => row.net),
+      ),
   });
   assert.deepEqual(result.get("base"), [1, 2, 3]);
   assert.deepEqual(result.get("main"), [2]);
   assert.deepEqual(result.get("real"), [2]);
+});
+
+test("each Last-N stage consumes only its parent lane and keeps its negative-only sample independent", async () => {
+  const { stageGrid, stageProgress } = await import("./stage-tree.ts");
+  const rule = { history: 16, last: 12, minPf: 1.1, lastPf: 1.1 };
+  const grid = stageGrid([0], [0], { base: 0, main: 1, real: 2, exec: 3 });
+  const source = Array.from({ length: 48 }, (_, index) => ({ index, net: -1 }));
+  const stages = new Map<
+    string,
+    {
+      parentKey: string;
+      stage: "base" | "main" | "real" | "exec";
+      window: { long: number; short: number; last: number };
+      input: readonly (typeof source)[number][];
+      rows: readonly (typeof source)[number][];
+    }
+  >();
+  const result = stageProgress(source, "BTC:short:cfg-A", rule, grid, {
+    include: () => true,
+    visit: (lane) => stages.set(lane.key, lane),
+  });
+  assert.equal(result.evaluated.base, 1);
+  assert.equal(result.evaluated.main, 1);
+  assert.equal(result.evaluated.real, 1);
+  assert.equal(result.evaluated.exec, 1);
+  for (const [key, lane] of stages) {
+    if (lane.stage === "base" || lane.stage === "exec") continue;
+    const parent = stages.get(lane.parentKey);
+    assert.ok(parent, key);
+    assert.ok(
+      lane.rows.every((row) => parent!.rows.includes(row)),
+      key,
+    );
+    if (lane.window.last)
+      assert.ok(
+        lane.rows.every((row) => row.net < 0),
+        key,
+      );
+  }
 });

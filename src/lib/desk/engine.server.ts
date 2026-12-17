@@ -2,6 +2,12 @@ import { liveStageEvidence } from "./progression";
 import { BASE_LONG_NS, stageGrid } from "./stage-tree";
 import { closedMinuteHistory, nextScanBatch, syncScanQueue } from "./scan";
 import { BASE_SHORT_NS, REPLAY_EVIDENCE } from "./evidence";
+import { stepPfRulesFromSettings, tpStepFloor } from "./step-pf";
+import {
+  autoIndicationCooldownMinutes,
+  autoMaxHoldMinutes,
+  indicationCooldownMs,
+} from "./runtime-policy";
 import { DEFAULT_SETTINGS, clampSettings, venueCost } from "./settings";
 import { runSelfTests } from "./selftest";
 import {
@@ -17,7 +23,11 @@ import {
   TYPE_VOLUME,
   type TrailMode,
 } from "./coords";
-import { indicationsFromMids, packSidesFromBars, type Bar } from "./indications";
+import {
+  indicationsFromMids,
+  packSidesFromBars,
+  type Bar,
+} from "./indications";
 import {
   decide,
   fitHawkes,
@@ -86,6 +96,7 @@ interface Pos {
   tierTargetQty?: number;
   tierFilledQty?: number;
   openedTs: number;
+  maxHoldMs: number;
   fundingAtEntry: number;
   fees: number;
   exitNet?: number;
@@ -142,7 +153,10 @@ interface Desk {
   bybit: VenueRt;
   books: Record<string, Book>;
   prints: Record<string, TradePrint[]>;
-  funding: Record<string, { rate: number; mark: number; index: number; ts: number }>;
+  funding: Record<
+    string,
+    { rate: number; mark: number; index: number; ts: number }
+  >;
   btc1h: number | null;
   sol1h: number | null;
   clockSkewMs: number | null;
@@ -151,7 +165,10 @@ interface Desk {
   startedTs: number;
   lastTickTs: number;
   scanQueue: Base[];
-  scanStatus: Map<Base, { state: "evaluated" | "blocked" | "error"; reason: string; ts: number }>;
+  scanStatus: Map<
+    Base,
+    { state: "evaluated" | "blocked" | "error"; reason: string; ts: number }
+  >;
   seq: number;
   lessonSeq: number;
   best: string;
@@ -166,7 +183,10 @@ interface Desk {
   firstFillDay: string;
   lock: boolean;
   executionEvidence: Map<string, { ts: number; net: number }[]>;
+  indicationResults: Map<string, { ts: number; net: number }[]>;
+  indicationPauseUntil: Map<string, number>;
   executionEvidenceGcAt?: number;
+  indicationResultsGcAt?: number;
   mids: Partial<Record<Base, number[]>>;
   rets: Partial<Record<Base, number[]>>;
   /** Closed and current 1-minute bars. The open minute is dropped before a pack read. */
@@ -184,10 +204,26 @@ interface Desk {
   nameWant: number;
 }
 
-const AGENTS: AgentId[] = ["HOUND", "VAULT", "FLASH", "SHADOW", "ALARM", "CASHOUT", "ECHO", "CHIEF"];
+const AGENTS: AgentId[] = [
+  "HOUND",
+  "VAULT",
+  "FLASH",
+  "SHADOW",
+  "ALARM",
+  "CASHOUT",
+  "ECHO",
+  "CHIEF",
+];
 
 function blankVenue(): VenueRt {
-  return { ok: false, lastTs: 0, latencyMs: null, error: "unknown", last4: "", quotes: {} };
+  return {
+    ok: false,
+    lastTs: 0,
+    latencyMs: null,
+    error: "unknown",
+    last4: "",
+    quotes: {},
+  };
 }
 
 function createDesk(): Desk {
@@ -253,6 +289,7 @@ function createDesk(): Desk {
     firstFillDay: "",
     lock: false,
     executionEvidence: new Map(),
+    indicationResults: new Map(),
     mids: {},
     rets: {},
     minutes: {},
@@ -261,6 +298,7 @@ function createDesk(): Desk {
     namesPending: false,
     evaluatedNames: new Set(),
     axisPauseBySet: new Map(),
+    indicationPauseUntil: new Map(),
     ideaCursor: {},
     arbLogAt: 0,
     names: [...BASES],
@@ -270,7 +308,9 @@ function createDesk(): Desk {
 }
 
 function bag(): { desk: Desk; timer?: ReturnType<typeof setInterval> } {
-  const g = globalThis as unknown as { __cts?: { desk: Desk; timer?: ReturnType<typeof setInterval> } };
+  const g = globalThis as unknown as {
+    __cts?: { desk: Desk; timer?: ReturnType<typeof setInterval> };
+  };
   if (!g.__cts) g.__cts = { desk: createDesk() };
   return g.__cts;
 }
@@ -317,13 +357,52 @@ function equityOf(d: Desk): number {
 const EVIDENCE_MAX_AGE_MS = 14 * 86_400_000;
 const EVIDENCE_LIMIT = 600;
 
-function executionKey(d: Desk, venue: VenueId, base: Base, side: Side, strategy: string, trail: TrailMode) {
+function executionKey(
+  d: Desk,
+  venue: VenueId,
+  base: Base,
+  side: Side,
+  strategy: string,
+  trail: TrailMode,
+) {
   const s = d.settings;
-  const venueSettings = venue === "bingx" ? [s.bingxEnv, s.bingxTaker, s.bingxMaker] : [s.bybitTaker, s.bybitMaker];
-  return JSON.stringify([venue, base, side, strategy, ...venueSettings, s.stopLoss,
-    s.holdMin, s.trailMode, s.trailDyn, s.tp1, s.tp2, s.tp3, s.tp1Frac, s.tp2Frac,
-    s.slipOfFees, s.leverage, s.maxPerTrade, s.gate, s.maxSlippage, s.maxSpreadBps,
-    ...(s.trailMode === 3 && strategy !== "arb" ? [trail] : [])]);
+  const venueSettings =
+    venue === "bingx"
+      ? [s.bingxEnv, s.bingxTaker, s.bingxMaker]
+      : [s.bybitTaker, s.bybitMaker];
+  return JSON.stringify([
+    venue,
+    base,
+    side,
+    strategy,
+    ...venueSettings,
+    s.stopLoss,
+    s.holdMin,
+    s.maxHoldMin,
+    s.autoMaxHold,
+    s.trailMode,
+    s.trailDyn,
+    s.tp1,
+    s.tp2,
+    s.tp3,
+    s.tp1Frac,
+    s.tp2Frac,
+    s.stepPfEnabled,
+    s.stepPfMode,
+    s.stepPfRatio,
+    s.stepPfMax,
+    s.stepPfMaxStepPct,
+    s.stepPfAutoRatio,
+    s.stepPfByStep,
+    s.stepPfBySlRatio,
+    s.slipOfFees,
+    s.leverage,
+    s.maxPerTrade,
+    s.gate,
+    s.maxSlippage,
+    s.maxSpreadBps,
+    ...(s.trailMode === 3 && strategy !== "arb" ? [trail] : []),
+  ]);
 }
 
 function stageGridOf(s: Settings) {
@@ -338,17 +417,37 @@ function stageGridOf(s: Settings) {
 
 function exactNets(d: Desk, key: string, now: number) {
   return (d.executionEvidence.get(key) ?? [])
-    .filter(({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now).map(({ net }) => net);
+    .filter(({ ts }) => ts > now - EVIDENCE_MAX_AGE_MS && ts <= now)
+    .map(({ net }) => net);
 }
 
 function stageEvidenceOf(d: Desk, key: string, now: number) {
-  return liveStageEvidence(exactNets(d, key, now), key, {
-    history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
-  }, d.settings.minPf, stageGridOf(d.settings));
+  const stepPfRules = stepPfRulesFromSettings(d.settings);
+  const minPf = tpStepFloor(
+    d.settings.minPf,
+    [d.settings.tp1, d.settings.tp2, d.settings.tp3].map((tp) => ({
+      tpPercent: tp * 100,
+      slRatio: d.settings.stopLoss / tp,
+    })),
+    stepPfRules,
+  );
+  return liveStageEvidence(
+    exactNets(d, key, now),
+    key,
+    {
+      history: d.settings.evidenceHistory,
+      last: d.settings.evidenceLast,
+      autoPf: d.settings.autoPf === 1,
+    },
+    minPf,
+    stageGridOf(d.settings),
+  );
 }
 
 function eligibleEvidence(d: Desk, key: string, now: number) {
-  return stageEvidenceOf(d, key, now).some(set => set.stage === "exec" && set.eligible);
+  return stageEvidenceOf(d, key, now).some(
+    (set) => set.stage === "exec" && set.eligible,
+  );
 }
 
 function axisPauseRemaining(d: Desk, key: string) {
@@ -358,24 +457,37 @@ function axisPauseRemaining(d: Desk, key: string) {
   return count;
 }
 
-function accrueEvidence(d: Desk, p: Pos, qty: number, price: number | null, final: boolean) {
+function accrueEvidence(
+  d: Desk,
+  p: Pos,
+  qty: number,
+  price: number | null,
+  final: boolean,
+) {
   const evidence = p.evidence;
   if (!evidence) return;
-  if (price === null || !Number.isFinite(price) || price <= 0) evidence.valid = false;
+  if (price === null || !Number.isFinite(price) || price <= 0)
+    evidence.valid = false;
   else {
     const { taker } = venueCost(d.settings, p.venue);
-    evidence.net += upnl(p.side, p.entry, price, qty) - price * qty * taker * (1 + d.settings.slipOfFees);
+    evidence.net +=
+      upnl(p.side, p.entry, price, qty) -
+      price * qty * taker * (1 + d.settings.slipOfFees);
   }
   if (!final) return;
   if (!evidence.paper) {
     // Signed profits cannot qualify a lane. An adverse or unverified close revokes its paper qualification.
-    if (!evidence.valid || evidence.net <= 0) d.executionEvidence.delete(evidence.key);
+    if (!evidence.valid || evidence.net <= 0)
+      d.executionEvidence.delete(evidence.key);
     return;
   }
   if (!evidence.valid || !Number.isFinite(evidence.net)) return;
   const ts = Date.now();
   const prior = d.executionEvidence.get(evidence.key) ?? [];
-  d.executionEvidence.set(evidence.key, [...prior, { ts, net: evidence.net }].slice(-EVIDENCE_LIMIT));
+  d.executionEvidence.set(
+    evidence.key,
+    [...prior, { ts, net: evidence.net }].slice(-EVIDENCE_LIMIT),
+  );
   if (ts - (d.executionEvidenceGcAt ?? 0) >= 60_000) {
     d.executionEvidenceGcAt = ts;
     for (const [key, rows] of d.executionEvidence) {
@@ -393,6 +505,7 @@ function keyOf(venue: VenueId, base: Base): string {
 function heal(d: Desk) {
   d.settings = clampSettings({ ...DEFAULT_SETTINGS, ...d.settings });
   if (!d.executionEvidence) d.executionEvidence = new Map();
+  if (!d.indicationResults) d.indicationResults = new Map();
   if (!d.mids) d.mids = {};
   if (!d.rets) d.rets = {};
   if (!d.minutes) d.minutes = {};
@@ -403,6 +516,7 @@ function heal(d: Desk) {
   if (!d.scanStatus) d.scanStatus = new Map();
   if (!d.ideaCursor) d.ideaCursor = {};
   if (!d.axisPauseBySet) d.axisPauseBySet = new Map();
+  if (!d.indicationPauseUntil) d.indicationPauseUntil = new Map();
   if (!Array.isArray(d.names)) d.names = [...BASES];
   if (!Number.isFinite(d.namesAt)) d.namesAt = 0;
   if (!Number.isFinite(d.nameWant)) d.nameWant = 0;
@@ -421,7 +535,6 @@ function pushMid(d: Desk, base: Base, px: number) {
     if (rets.length > 24) rets.shift();
     d.rets[base] = rets;
   }
-
 }
 
 function trailsFor(d: Desk): TrailMode[] {
@@ -432,7 +545,11 @@ function trailsFor(d: Desk): TrailMode[] {
   return ["fixed", "dyn"];
 }
 
-function ideasOf(d: Desk, base: Base, now: number): { side: Side; score: number; kind: string }[] {
+function ideasOf(
+  d: Desk,
+  base: Base,
+  now: number,
+): { side: Side; score: number; kind: string }[] {
   const bars = closedMinuteHistory(d.minutes[base] ?? [], now);
   const pack = bars ? packSidesFromBars(bars) : [];
   const mids = d.mids[base];
@@ -457,7 +574,8 @@ function ideasOf(d: Desk, base: Base, now: number): { side: Side; score: number;
   const btc = btcIndication(ret, btcRet, beta);
   const rev = reverseIndication(ret, btcRet, atrPct / 4);
   const moves: { side: Side; score: number; kind: string }[] = [];
-  if (btc.side) moves.push({ side: btc.side, score: btc.score, kind: `btc ${btc.note}` });
+  if (btc.side)
+    moves.push({ side: btc.side, score: btc.score, kind: `btc ${btc.note}` });
   if (rev.side) moves.push({ side: rev.side, score: rev.score, kind: "rev" });
   moves.sort((a, b) => b.score - a.score);
   return [...moves, ...indicationsFromMids(mids), ...pack];
@@ -480,9 +598,13 @@ export async function tickAndSnapshot(): Promise<DeskSnapshot> {
 async function bootMinutes(d: Desk) {
   try {
     const { loadBaseMinutes } = await import("./history.server");
-    const names = [...d.names].sort((a, b) => (d.minutes[a]?.at(-1)?.t ?? 0) - (d.minutes[b]?.at(-1)?.t ?? 0));
+    const names = [...d.names].sort(
+      (a, b) => (d.minutes[a]?.at(-1)?.t ?? 0) - (d.minutes[b]?.at(-1)?.t ?? 0),
+    );
     for (let i = 0; i < names.length; i += 4) {
-      const current = names.slice(i, i + 4).filter((base) => d.names.includes(base));
+      const current = names
+        .slice(i, i + 4)
+        .filter((base) => d.names.includes(base));
       const rows = await loadBaseMinutes(current);
       for (const { base, rows: closed } of rows) {
         if (d.names.includes(base)) d.minutes[base] = closed;
@@ -505,7 +627,11 @@ async function tick() {
     heal(d);
     rollDay(d, now);
     if (now - d.lastClock > 10_000) await refreshClock(d);
-    if (!d.namesPending && (now - d.namesAt > 5 * 60_000 || d.nameWant !== d.settings.symbolCount)) void refreshNames(d);
+    if (
+      !d.namesPending &&
+      (now - d.namesAt > 5 * 60_000 || d.nameWant !== d.settings.symbolCount)
+    )
+      void refreshNames(d);
     if (now - d.lastTicker > 2500) await refreshBingx(d);
     if (now - d.lastKline > 60_000) void refreshHours(d);
     if (d.names.length && !d.minuteBoot && now - d.lastMinuteBoot >= 1000) {
@@ -516,12 +642,19 @@ async function tick() {
     await managePositions(d);
     const batch = Math.max(1, d.settings.batchSize);
     const bases = nextScanBatch(d.scanQueue, d.names, batch);
-    const tapeResults = await Promise.allSettled(bases.map((base) => pollTape(d, "bingx", base)));
+    const tapeResults = await Promise.allSettled(
+      bases.map((base) => pollTape(d, "bingx", base)),
+    );
     tapeResults.forEach((result, index) => {
-      if (result.status === "rejected") log(d, `ERROR ${bases[index]} trade tape refresh`, "down");
+      if (result.status === "rejected")
+        log(d, `ERROR ${bases[index]} trade tape refresh`, "down");
     });
     if (d.bybit.ok && !d.bingx.ok) {
-      await Promise.allSettled(bases.filter((base) => markPx(d, "bybit", base) !== null).map(base => pollTape(d, "bybit", base)));
+      await Promise.allSettled(
+        bases
+          .filter((base) => markPx(d, "bybit", base) !== null)
+          .map((base) => pollTape(d, "bybit", base)),
+      );
     }
     for (const base of bases) {
       if (!d.names.includes(base)) continue;
@@ -538,7 +671,8 @@ async function tick() {
     archiveLessons(d);
     if (now - d.lastSample > 15_000) {
       d.equityCurve.push({ t: Date.now(), e: round2(equityOf(d)) });
-      if (d.equityCurve.length > 240) d.equityCurve.splice(0, d.equityCurve.length - 240);
+      if (d.equityCurve.length > 240)
+        d.equityCurve.splice(0, d.equityCurve.length - 240);
       d.lastSample = Date.now();
     }
     if (d.logs.length === 0 || Date.now() - d.logs[0]!.ts > 50_000) {
@@ -548,7 +682,11 @@ async function tick() {
     d.lastTickTs = Date.now();
   } catch (err) {
     d.dayErrors = true;
-    log(d, `ERROR tick ${err instanceof Error ? err.message : "unknown"}`, "down");
+    log(
+      d,
+      `ERROR tick ${err instanceof Error ? err.message : "unknown"}`,
+      "down",
+    );
   } finally {
     d.lock = false;
   }
@@ -570,26 +708,40 @@ async function refreshNames(d: Desk) {
   d.namesPending = true;
   const settings = d.settings;
   d.nameWant = settings.symbolCount;
-  const current = () => d.settings.symbolCount === settings.symbolCount &&
-    d.settings.rankMode === settings.rankMode && d.settings.bingxEnv === settings.bingxEnv;
+  const current = () =>
+    d.settings.symbolCount === settings.symbolCount &&
+    d.settings.rankMode === settings.rankMode &&
+    d.settings.bingxEnv === settings.bingxEnv;
   const installNames = (names: Base[]) => {
     const active = new Set(names);
-    if (names.some(name => !d.names.includes(name))) d.lastTicker = 0;
+    if (names.some((name) => !d.names.includes(name))) d.lastTicker = 0;
     d.scanQueue = syncScanQueue(d.scanQueue, d.names, names);
     d.names = names;
-    for (const base of d.scanStatus.keys()) if (!active.has(base)) d.scanStatus.delete(base);
-    for (const base of Object.keys(d.minutes)) if (!active.has(base)) delete d.minutes[base];
-    d.evaluatedNames = new Set(names.filter(name => d.evaluatedNames.has(name)));
+    for (const base of d.scanStatus.keys())
+      if (!active.has(base)) d.scanStatus.delete(base);
+    for (const base of Object.keys(d.minutes))
+      if (!active.has(base)) delete d.minutes[base];
+    d.evaluatedNames = new Set(
+      names.filter((name) => d.evaluatedNames.has(name)),
+    );
   };
   try {
     const { loadTradeNames } = await import("./history.server");
     const { rankModeOf } = await import("./universe");
-    const got = await loadTradeNames(settings.symbolCount, rankModeOf(settings.rankMode), bingxBookOf(settings.bingxEnv), names => {
-      if (current() && names.length > d.names.length) {
-        installNames(names);
-        log(d, `UNIVERSE ${names.length}/${settings.symbolCount} · scanning while hourly ranks load`);
-      }
-    });
+    const got = await loadTradeNames(
+      settings.symbolCount,
+      rankModeOf(settings.rankMode),
+      bingxBookOf(settings.bingxEnv),
+      (names) => {
+        if (current() && names.length > d.names.length) {
+          installNames(names);
+          log(
+            d,
+            `UNIVERSE ${names.length}/${settings.symbolCount} · scanning while hourly ranks load`,
+          );
+        }
+      },
+    );
     if (!current()) {
       d.namesAt = 0;
       return;
@@ -600,11 +752,22 @@ async function refreshNames(d: Desk) {
     }
     const prev = d.names.join(",");
     installNames(got.names);
-    if (d.names.join(",") !== prev || got.names.length !== settings.symbolCount) {
-      log(d, `UNIVERSE ${got.note}`, got.names.length === settings.symbolCount ? "info" : "warn");
+    if (
+      d.names.join(",") !== prev ||
+      got.names.length !== settings.symbolCount
+    ) {
+      log(
+        d,
+        `UNIVERSE ${got.note}`,
+        got.names.length === settings.symbolCount ? "info" : "warn",
+      );
     }
   } catch (err) {
-    log(d, `UNIVERSE ${err instanceof Error ? err.message : "unknown"}`, "down");
+    log(
+      d,
+      `UNIVERSE ${err instanceof Error ? err.message : "unknown"}`,
+      "down",
+    );
   } finally {
     d.namesPending = false;
   }
@@ -620,12 +783,21 @@ async function refreshClock(d: Desk) {
   }
   d.clockSkewMs = r.server - Date.now();
   if (Math.abs(d.clockSkewMs) > 2000) {
-    log(d, `ERROR clock drift ${d.clockSkewMs}ms · new entries stopped`, "down");
+    log(
+      d,
+      `ERROR clock drift ${d.clockSkewMs}ms · new entries stopped`,
+      "down",
+    );
   }
 }
 
 async function refreshBingx(d: Desk) {
-  const names = [...new Set([...(d.names.length ? d.names : BASES), ...d.positions.filter((p) => p.venue === "bingx").map((p) => p.base)])];
+  const names = [
+    ...new Set([
+      ...(d.names.length ? d.names : BASES),
+      ...d.positions.filter((p) => p.venue === "bingx").map((p) => p.base),
+    ]),
+  ];
   const r = await bingxTickers(names);
   d.lastTicker = Date.now();
   if ("error" in r) {
@@ -645,7 +817,10 @@ async function refreshBingx(d: Desk) {
 async function refreshHours(d: Desk) {
   d.lastKline = Date.now();
   const { loadHourCloses } = await import("./history.server");
-  const [btc, sol] = await Promise.all([loadHourCloses("BTC"), loadHourCloses("SOL")]);
+  const [btc, sol] = await Promise.all([
+    loadHourCloses("BTC"),
+    loadHourCloses("SOL"),
+  ]);
   d.btc1h = "error" in btc ? null : (btc.last - btc.prev) / btc.prev;
   d.sol1h = "error" in sol ? null : (sol.last - sol.prev) / sol.prev;
   const mode = modeOf(d);
@@ -680,14 +855,16 @@ async function refreshBybit(d: Desk) {
 }
 
 async function pollTape(d: Desk, venue: VenueId, base: Base) {
-  const r = venue === "bingx" ? await bingxTrades(base) : await bybitTrades(base);
+  const r =
+    venue === "bingx" ? await bingxTrades(base) : await bybitTrades(base);
   if ("error" in r) {
     log(d, `ERROR ${venue.toUpperCase()} ${base} trades ${r.error}`, "down");
     return;
   }
   const k = keyOf(venue, base);
   const buf = d.prints[k] ?? [];
-  const identity = (trade: TradePrint) => `${trade.ts}:${trade.price}:${trade.qty}:${trade.buy}`;
+  const identity = (trade: TradePrint) =>
+    `${trade.ts}:${trade.price}:${trade.qty}:${trade.buy}`;
   const seen = new Set(buf.map(identity));
   for (const t of r.trades) {
     const id = identity(t);
@@ -700,13 +877,26 @@ async function pollTape(d: Desk, venue: VenueId, base: Base) {
   d.prints[k] = buf;
 }
 
-function tapeLean(prints: TradePrint[]): { lean: "long" | "short" | "neutral"; p: number | null; echo: number; whales: number; lambda: number; mu: number } {
+function tapeLean(prints: TradePrint[]): {
+  lean: "long" | "short" | "neutral";
+  p: number | null;
+  echo: number;
+  whales: number;
+  lambda: number;
+  mu: number;
+} {
   const now = Date.now();
   const recent = prints.filter((t) => now - t.ts < 180_000);
   const buys = recent.filter((t) => t.buy);
   const sells = recent.filter((t) => !t.buy);
-  const fitB = fitHawkes(buys.map((t) => t.ts), now);
-  const fitS = fitHawkes(sells.map((t) => t.ts), now);
+  const fitB = fitHawkes(
+    buys.map((t) => t.ts),
+    now,
+  );
+  const fitS = fitHawkes(
+    sells.map((t) => t.ts),
+    now,
+  );
   const buyQ = buys.reduce((s, t) => s + t.quote, 0);
   const sellQ = sells.reduce((s, t) => s + t.quote, 0);
   const tot = buyQ + sellQ;
@@ -722,17 +912,44 @@ function tapeLean(prints: TradePrint[]): { lean: "long" | "short" | "neutral"; p
     }
   }
   const last60 = prints.filter((t) => now - t.ts <= 60_000).length;
-  const prev60 = prints.filter((t) => now - t.ts > 60_000 && now - t.ts <= 120_000).length;
-  const echo = prev60 === 0 ? (last60 > 8 ? 0.4 : 0) : Math.max(0, Math.min(1, last60 / prev60 / 3));
+  const prev60 = prints.filter(
+    (t) => now - t.ts > 60_000 && now - t.ts <= 120_000,
+  ).length;
+  const echo =
+    prev60 === 0
+      ? last60 > 8
+        ? 0.4
+        : 0
+      : Math.max(0, Math.min(1, last60 / prev60 / 3));
   const quotes = recent.map((t) => t.quote).sort((a, b) => a - b);
   const med = quotes[Math.floor(quotes.length / 2)] ?? 0;
   const large = med > 0 ? recent.filter((t) => t.quote >= med * 8) : [];
   const largeBuy = large.filter((t) => t.buy).length;
   const largeSell = large.length - largeBuy;
-  const whales = large.length >= 3 && (largeBuy >= 3 || largeSell >= 3) ? 1 : large.length ? 0.3 : 0;
+  const whales =
+    large.length >= 3 && (largeBuy >= 3 || largeSell >= 3)
+      ? 1
+      : large.length
+        ? 0.3
+        : 0;
   const lambda = Math.max(fitB.lambda, fitS.lambda);
   const mu = Math.max(fitB.mu, fitS.mu);
   return { lean, p, echo, whales, lambda, mu };
+}
+
+function maxHoldMs(d: Desk, base: Base, venue: VenueId): number {
+  const { maxHoldMin, holdMin, autoMaxHold, tp1 } = d.settings;
+  if (!autoMaxHold) return maxHoldMin * 60_000;
+  const bars =
+    closedMinuteHistory(d.minutes[base] ?? [], Date.now())?.slice(-24) ?? [];
+  const avgRange = bars.length
+    ? bars.reduce(
+        (sum, bar) => sum + (bar.h - bar.l) / Math.max(bar.c, 1e-12),
+        0,
+      ) / bars.length
+    : 0;
+  const cost = venueCost(d.settings, venue).roundTrip;
+  return autoMaxHoldMinutes(tp1, avgRange, cost, holdMin, maxHoldMin) * 60_000;
 }
 
 async function managePositions(d: Desk) {
@@ -741,20 +958,52 @@ async function managePositions(d: Desk) {
     if (mark === null) {
       if (!p.blindSince) p.blindSince = Date.now();
       if (Date.now() - p.blindSince >= d.settings.blindExitS * 1000) {
-        log(d, `ERROR ${p.base} blind ${d.settings.blindExitS}s · book unknown, cannot mark a price`, "down");
+        log(
+          d,
+          `ERROR ${p.base} blind ${d.settings.blindExitS}s · book unknown, cannot mark a price`,
+          "down",
+        );
         p.blindSince = Date.now();
       }
       continue;
     }
     p.blindSince = 0;
+    if (Date.now() - p.openedTs >= p.maxHoldMs) {
+      await flatten(d, p, mark, "maximum hold", "warn");
+      const mate = p.pairId
+        ? d.positions.find((row) => row.pairId === p.pairId)
+        : undefined;
+      if (mate)
+        await flatten(
+          d,
+          mate,
+          markPx(d, mate.venue, mate.base) ?? mate.entry,
+          "maximum hold",
+          "warn",
+        );
+      continue;
+    }
     if (p.side === "long") p.peak = Math.max(p.peak, mark);
     else p.peak = Math.min(p.peak, mark);
     if (p.trail !== "off" && p.baseDist > 0) {
-      const next = trailStop(p.side, p.entry, p.peak, p.baseDist, p.trail, d.settings.trailDyn);
+      const next = trailStop(
+        p.side,
+        p.entry,
+        p.peak,
+        p.baseDist,
+        p.trail,
+        d.settings.trailDyn,
+      );
       p.stop = tightenStop(p.side, p.stop, next);
     }
     const fund = d.funding[keyOf(p.venue, p.base)];
-    if (fund && Date.now() - fund.ts < 60_000 && Math.sign(fund.rate) !== Math.sign(p.fundingAtEntry) && Math.abs(fund.rate) > 0.00005 && Math.abs(p.fundingAtEntry) > 0.00005) {
+    if (
+      fund &&
+      Date.now() - fund.ts < 60_000 &&
+      Math.sign(fund.rate) !== Math.sign(p.fundingAtEntry) &&
+      Math.abs(fund.rate) > 0.00005 &&
+      Math.abs(p.fundingAtEntry) > 0.00005
+    ) {
       await flatten(d, p, mark, "funding flip", "warn");
       continue;
     }
@@ -763,13 +1012,19 @@ async function managePositions(d: Desk) {
       await flatten(d, p, mark, "stop", "down");
       continue;
     }
-    const gain = p.side === "long" ? (mark - p.entry) / p.entry : (p.entry - mark) / p.entry;
+    const gain =
+      p.side === "long"
+        ? (mark - p.entry) / p.entry
+        : (p.entry - mark) / p.entry;
     const tiers = [d.settings.tp1, d.settings.tp2, d.settings.tp3];
     if (p.pairId && p.tag.startsWith("arb")) {
-      const other = p.venue === "bingx" ? d.bybit.quotes[p.base] : d.bingx.quotes[p.base];
+      const other =
+        p.venue === "bingx" ? d.bybit.quotes[p.base] : d.bingx.quotes[p.base];
       const mine = (p.venue === "bingx" ? d.bingx : d.bybit).quotes[p.base];
       if (other && mine && other.last > 0 && mine.last > 0) {
-        const gap = (Math.abs(other.last - mine.last) / ((other.last + mine.last) / 2)) * 10_000;
+        const gap =
+          (Math.abs(other.last - mine.last) / ((other.last + mine.last) / 2)) *
+          10_000;
         if (gap <= 3) {
           await flatten(d, p, mark, "arb close", "up");
           const mate = d.positions.find((x) => x.pairId === p.pairId);
@@ -784,9 +1039,14 @@ async function managePositions(d: Desk) {
     if (p.tier < 3 && gain >= tiers[p.tier]!) {
       await takeTier(d, p, mark);
     } else if (p.tier >= 1) {
-      const trailed = p.side === "long" ? p.peak * (1 - d.settings.stopLoss) : p.peak * (1 + d.settings.stopLoss);
-      if (p.side === "long" && trailed > p.stop) p.stop = Math.max(trailed, p.entry);
-      if (p.side === "short" && trailed < p.stop) p.stop = Math.min(trailed, p.entry);
+      const trailed =
+        p.side === "long"
+          ? p.peak * (1 - d.settings.stopLoss)
+          : p.peak * (1 + d.settings.stopLoss);
+      if (p.side === "long" && trailed > p.stop)
+        p.stop = Math.max(trailed, p.entry);
+      if (p.side === "short" && trailed < p.stop)
+        p.stop = Math.min(trailed, p.entry);
     }
   }
   const eq = equityOf(d);
@@ -829,57 +1089,121 @@ async function consider(d: Desk, base: Base) {
   agent(
     d,
     "SHADOW",
-    tape.whales > 0 ? `${base} large prints vs this tape · bonus ${tape.whales}` : `${base} no cluster · print tape, not wallets`,
+    tape.whales > 0
+      ? `${base} large prints vs this tape · bonus ${tape.whales}`
+      : `${base} no cluster · print tape, not wallets`,
     "run",
   );
-  agent(d, "ECHO", `${base} echo ${tape.echo.toFixed(2)} · weight cap ${(d.settings.echoMaxWeight * 100).toFixed(0)}%`, "run");
+  agent(
+    d,
+    "ECHO",
+    `${base} echo ${tape.echo.toFixed(2)} · weight cap ${(d.settings.echoMaxWeight * 100).toFixed(0)}%`,
+    "run",
+  );
 
   pushMid(d, base, q.last);
   const spr = spreadBps(q.bid, q.ask);
   const now = Date.now();
-  const signals = ideasOf(d, base, now).map(idea => ({ side: idea.side, kind: idea.kind,
-    probability: Math.min(0.72, 0.56 + Math.min(0.12, idea.score)) as number | null }));
-  if (tape.lean !== "neutral") signals.unshift({ side: tape.lean, kind: "tape", probability: tape.p });
-  const grid = stageGridOf(d.settings);
-  const window = {
-    history: d.settings.evidenceHistory, last: d.settings.evidenceLast, autoPf: d.settings.autoPf === 1,
-  };
+  const signals = ideasOf(d, base, now).map((idea) => ({
+    side: idea.side,
+    kind: idea.kind,
+    probability: Math.min(0.72, 0.56 + Math.min(0.12, idea.score)) as
+      number | null,
+  }));
+  if (tape.lean !== "neutral")
+    signals.unshift({ side: tape.lean, kind: "tape", probability: tape.p });
   const trails = trailsFor(d);
   const openCount = { long: 0, short: 0 };
   for (const pos of d.positions) openCount[pos.side]++;
-  const checks = signals.flatMap(signal => trails.map(trail => {
-    const key = executionKey(d, venue, base, signal.side, signal.kind, trail);
-    const closes = exactNets(d, key, now);
-    const sets = liveStageEvidence(closes, key, window, d.settings.minPf, grid);
-    const passed = sets.some(set => set.stage === "exec" && set.eligible);
-    return { ...signal, trail, key, closes, passed, pause: axisPauseRemaining(d, key),
-      space: openCount[signal.side] < d.settings.axisCont };
-  }));
-  const ready = checks.filter(check => check.pause === 0 && check.space &&
-    (d.mode === "PAPER" || (venue === "bingx" && check.passed)));
+  const checks = signals.flatMap((signal) =>
+    trails.map((trail) => {
+      const key = executionKey(d, venue, base, signal.side, signal.kind, trail);
+      const closes = exactNets(d, key, now);
+      const sets = stageEvidenceOf(d, key, now);
+      const passed = sets.some((set) => set.stage === "exec" && set.eligible);
+      const cooldown = (d.indicationPauseUntil.get(key) ?? 0) > now;
+      if (!cooldown) d.indicationPauseUntil.delete(key);
+      return {
+        ...signal,
+        trail,
+        key,
+        closes,
+        passed,
+        cooldown,
+        pause: axisPauseRemaining(d, key),
+        space: openCount[signal.side] < d.settings.axisCont,
+      };
+    }),
+  );
+  const ready = checks.filter(
+    (check) =>
+      check.pause === 0 &&
+      !check.cooldown &&
+      check.space &&
+      (d.mode === "PAPER" || (venue === "bingx" && check.passed)),
+  );
   const cursor = d.ideaCursor[base] ?? 0;
   const next = ready[cursor % ready.length];
   if (!next) {
-    const samples = checks.reduce((max, row) => Math.max(max, row.closes.length), 0);
+    const samples = checks.reduce(
+      (max, row) => Math.max(max, row.closes.length),
+      0,
+    );
     const minimum = BASE_LONG_NS[0] + BASE_SHORT_NS[0];
-    const reason = !checks.length ? "no active signal" :
-      d.mode === "LIVE" && venue !== "bingx" ? "venue not enabled for signed entry" :
-      d.mode === "LIVE" && !checks.some(row => row.passed) ?
-        (samples < minimum ? `Base samples ${samples}/${minimum} across ${checks.length} exact lanes` : `Stage Last-N failed on ${checks.length} exact lanes`) :
-      checks.every(row => !row.space) ? "axis count" : "axis pause";
+    const reason = !checks.length
+      ? "no active signal"
+      : d.mode === "LIVE" && venue !== "bingx"
+        ? "venue not enabled for signed entry"
+        : d.mode === "LIVE" && !checks.some((row) => row.passed)
+          ? samples < minimum
+            ? `Base samples ${samples}/${minimum} across ${checks.length} exact lanes`
+            : `Stage Last-N failed on ${checks.length} exact lanes`
+          : checks.every((row) => !row.space)
+            ? "axis count"
+            : checks.some((row) => row.cooldown)
+              ? "indication cooldown"
+              : "axis pause";
     log(d, `SKIP ${venue.toUpperCase()} ${base} ${reason}`);
     skip(reason);
     agent(d, "FLASH", "waiting", "wait");
     return;
   }
   d.ideaCursor[base] = cursor + 1;
-  const { side: lean, probability: leanP, kind, trail, key: proofKey, closes: exactCloses } = next;
-  agent(d, "VAULT", `${base} ${kind} ${trail} → ${lean} · ${checks.length} lanes evaluated`, "run");
-  const axis = sequentialOnNets(exactCloses, d.settings.longN, d.settings.shortN,
-    d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1);
-  const riskFraction = axisFraction(d.settings.maxPerTrade, axis.ok ? axis.passed : 0, d.settings.axisVolume);
-  const production = d.mode === "LIVE" && venue === "bingx" && bingxBookOf(d.settings.bingxEnv) === "prod";
-  const requested = production ? Math.min(riskFraction, d.settings.carefulCap) : riskFraction;
+  const {
+    side: lean,
+    probability: leanP,
+    kind,
+    trail,
+    key: proofKey,
+    closes: exactCloses,
+  } = next;
+  agent(
+    d,
+    "VAULT",
+    `${base} ${kind} ${trail} → ${lean} · ${checks.length} lanes evaluated`,
+    "run",
+  );
+  const axis = sequentialOnNets(
+    exactCloses,
+    d.settings.longN,
+    d.settings.shortN,
+    d.settings.lastN,
+    d.settings.minPf,
+    true,
+    d.settings.autoPf === 1,
+  );
+  const riskFraction = axisFraction(
+    d.settings.maxPerTrade,
+    axis.ok ? axis.passed : 0,
+    d.settings.axisVolume,
+  );
+  const production =
+    d.mode === "LIVE" &&
+    venue === "bingx" &&
+    bingxBookOf(d.settings.bingxEnv) === "prod";
+  const requested = production
+    ? Math.min(riskFraction, d.settings.carefulCap)
+    : riskFraction;
   const contract = production ? await bingxContract(base, "prod") : null;
   if (contract && "error" in contract) {
     skip("production contract unavailable");
@@ -888,7 +1212,9 @@ async function consider(d: Desk, base: Base) {
 
   const [bookR, fundR] = await Promise.all([
     venue === "bingx" ? bingxBook(base) : bybitBook(base),
-    venue === "bingx" ? bingxFunding(base) : { error: "bybit funding not read on this tick" as const },
+    venue === "bingx"
+      ? bingxFunding(base)
+      : { error: "bybit funding not read on this tick" as const },
   ]);
   let book: Book | null = null;
   if (!("error" in bookR)) {
@@ -898,23 +1224,42 @@ async function consider(d: Desk, base: Base) {
   if (!("error" in fundR)) d.funding[keyOf(venue, base)] = fundR.funding;
 
   const touch = lean === "long" ? q.ask : q.bid;
-  const trialMargin = d.cash * (modeOf(d) === "CAREFUL" ? Math.min(requested, d.settings.carefulCap) : requested);
+  const trialMargin =
+    d.cash *
+    (modeOf(d) === "CAREFUL"
+      ? Math.min(requested, d.settings.carefulCap)
+      : requested);
   const targetQty = touch > 0 ? (trialMargin * d.settings.leverage) / touch : 0;
-  const rawQty = contract ? floorToContract(targetQty, contract) : roundQty(touch, targetQty);
-  if (contract && (!(rawQty >= contract.minQty) || rawQty * touch < contract.minUsdt)) {
+  const rawQty = contract
+    ? floorToContract(targetQty, contract)
+    : roundQty(touch, targetQty);
+  if (
+    contract &&
+    (!(rawQty >= contract.minQty) || rawQty * touch < contract.minUsdt)
+  ) {
     skip("production size below contract minimum");
     return;
   }
   const levels = book ? (lean === "long" ? book.asks : book.bids) : [];
-  const walk = walkBook(lean === "long" ? "buy" : "sell", rawQty, levels, d.settings.maxSlippage, touch);
+  const walk = walkBook(
+    lean === "long" ? "buy" : "sell",
+    rawQty,
+    levels,
+    d.settings.maxSlippage,
+    touch,
+  );
   const depthOk = book ? walk.ok && walk.filled >= rawQty * 0.999 : null;
   const fund = d.funding[keyOf(venue, base)];
-  const indexDev = fund && fund.index > 0 ? (fund.mark - fund.index) / fund.index : null;
+  const indexDev =
+    fund && fund.index > 0 ? (fund.mark - fund.index) / fund.index : null;
   const other = venue === "bingx" ? d.bybit.quotes[base] : d.bingx.quotes[base];
   let quality: number | null = null;
   if (other && other.last > 0 && q.last > 0) {
-    const gap = Math.min(1, (Math.abs(other.last - q.last) / q.last) * 10_000 / 20);
-    const liq = Math.min(1, ((q.bidQty * q.bid + q.askQty * q.ask) / 50_000));
+    const gap = Math.min(
+      1,
+      ((Math.abs(other.last - q.last) / q.last) * 10_000) / 20,
+    );
+    const liq = Math.min(1, (q.bidQty * q.bid + q.askQty * q.ask) / 50_000);
     quality = qualityScore({
       gap,
       liq,
@@ -980,9 +1325,18 @@ async function consider(d: Desk, base: Base) {
   const decision = decide(input);
   if (decision.action !== "FIRE" || !decision.side || !decision.margin) {
     const tone = decision.action === "REJECTED" ? "warn" : "info";
-    log(d, `${decision.action} ${venue.toUpperCase()} ${base} ${decision.reason}`, tone);
+    log(
+      d,
+      `${decision.action} ${venue.toUpperCase()} ${base} ${decision.reason}`,
+      tone,
+    );
     skip(decision.reason);
-    agent(d, "VAULT", `${base} ${decision.reason}`, decision.action === "REJECTED" ? "down" : "idle");
+    agent(
+      d,
+      "VAULT",
+      `${base} ${decision.reason}`,
+      decision.action === "REJECTED" ? "down" : "idle",
+    );
     agent(d, "FLASH", "no order", "wait");
     if (decision.action === "LESSON" && decision.lessonId) {
       const lesson = d.lessons.find((l) => l.id === decision.lessonId);
@@ -994,7 +1348,10 @@ async function consider(d: Desk, base: Base) {
     skip("decision side differs from evaluated lane");
     return;
   }
-  if (!trailsFor(d).includes(trail) || executionKey(d, venue, base, lean, kind, trail) !== proofKey) {
+  if (
+    !trailsFor(d).includes(trail) ||
+    executionKey(d, venue, base, lean, kind, trail) !== proofKey
+  ) {
     skip("configuration changed during entry checks");
     return;
   }
@@ -1003,7 +1360,9 @@ async function consider(d: Desk, base: Base) {
     log(d, `REJECTED ${venue.toUpperCase()} ${base} book walk failed`, "warn");
     return;
   }
-  const qty0 = contract ? floorToContract(walk.filled, contract) : roundQty(touch, walk.filled);
+  const qty0 = contract
+    ? floorToContract(walk.filled, contract)
+    : roundQty(touch, walk.filled);
   if (!(qty0 > 0)) {
     skip("size rounds to zero");
     log(d, `SKIP ${venue.toUpperCase()} ${base} size rounds to 0`);
@@ -1012,7 +1371,15 @@ async function consider(d: Desk, base: Base) {
   let qty = qty0;
   let fillPx = walk.vwap;
   if (d.mode === "LIVE") {
-    const live = await sendLive(d, venue, base, decision.side, qty, proofKey, walk.vwap);
+    const live = await sendLive(
+      d,
+      venue,
+      base,
+      decision.side,
+      qty,
+      proofKey,
+      walk.vwap,
+    );
     if ("error" in live) {
       log(d, `ERROR LIVE ${venue.toUpperCase()} ${base} ${live.error}`, "down");
       agent(d, "FLASH", live.error, "down");
@@ -1043,6 +1410,7 @@ async function consider(d: Desk, base: Base) {
     leverage: d.settings.leverage,
     tier: 0,
     openedTs: Date.now(),
+    maxHoldMs: maxHoldMs(d, base, venue),
     fundingAtEntry: fund?.rate ?? 0,
     fees: fee,
     peak: fillPx,
@@ -1052,9 +1420,16 @@ async function consider(d: Desk, base: Base) {
     baseDist: Math.abs(fillPx - stop),
     trail,
     pairId: "",
-    evidence: { key: proofKey, paper: d.mode === "PAPER",
-      net: -fee * (1 + d.settings.slipOfFees), valid: true },
-    signedBook: d.mode === "LIVE" && venue === "bingx" ? bingxBookOf(d.settings.bingxEnv) : undefined,
+    evidence: {
+      key: proofKey,
+      paper: d.mode === "PAPER",
+      net: -fee * (1 + d.settings.slipOfFees),
+      valid: true,
+    },
+    signedBook:
+      d.mode === "LIVE" && venue === "bingx"
+        ? bingxBookOf(d.settings.bingxEnv)
+        : undefined,
   };
   d.positions.push(pos);
   record("evaluated", "order opened");
@@ -1085,8 +1460,15 @@ async function sendLive(
   qty: number,
   proofKey: string,
   mark?: number,
-): Promise<{ ok: true; qty: number; avgPrice: number | null } | { error: string }> {
-  if (d.mode !== "LIVE" || d.killed || venue !== "bingx" || !eligibleEvidence(d, proofKey, Date.now())) {
+): Promise<
+  { ok: true; qty: number; avgPrice: number | null } | { error: string }
+> {
+  if (
+    d.mode !== "LIVE" ||
+    d.killed ||
+    venue !== "bingx" ||
+    !eligibleEvidence(d, proofKey, Date.now())
+  ) {
     return { error: "strategy execution evidence below minimum" };
   }
   if (d.liveMax === null) return { error: "live cap unknown" };
@@ -1097,11 +1479,22 @@ async function sendLive(
   if (!keys) return { error: "bingx key missing" };
   const book = bingxBookOf(d.settings.bingxEnv);
   if (book === "prod") {
-    const [positions, orders] = await Promise.all([bingxPositions(keys, book, base), bingxOpenOrders(keys, book, base)]);
-    if ("error" in positions || "error" in orders) return { error: "production order ownership could not be verified" };
-    if (positions.rows.some((row) => row.qty > 0) || orders.count > 0) return { error: "production symbol has existing exchange exposure" };
-    if (d.mode !== "LIVE" || d.killed || d.keys.bingx !== keys || d.settings.bingxEnv !== 0 ||
-        !eligibleEvidence(d, proofKey, Date.now())) return { error: "production activation changed during reconciliation" };
+    const [positions, orders] = await Promise.all([
+      bingxPositions(keys, book, base),
+      bingxOpenOrders(keys, book, base),
+    ]);
+    if ("error" in positions || "error" in orders)
+      return { error: "production order ownership could not be verified" };
+    if (positions.rows.some((row) => row.qty > 0) || orders.count > 0)
+      return { error: "production symbol has existing exchange exposure" };
+    if (
+      d.mode !== "LIVE" ||
+      d.killed ||
+      d.keys.bingx !== keys ||
+      d.settings.bingxEnv !== 0 ||
+      !eligibleEvidence(d, proofKey, Date.now())
+    )
+      return { error: "production activation changed during reconciliation" };
   }
   const { bingxMarketOrder } = await import("./venues.server");
   const r = await bingxMarketOrder({
@@ -1122,7 +1515,8 @@ async function sendLive(
     }
     return r;
   }
-  if (!(r.qty > 0) || r.avgPrice === null) return { error: `order ${r.orderId} closed without a fill` };
+  if (!(r.qty > 0) || r.avgPrice === null)
+    return { error: `order ${r.orderId} closed without a fill` };
   return { ok: true, qty: r.qty, avgPrice: r.avgPrice };
 }
 
@@ -1131,7 +1525,13 @@ interface Reduction {
   avgPrice: number | null;
 }
 
-function creditExit(d: Desk, position: Pos, price: number, qty: number, signed: boolean) {
+function creditExit(
+  d: Desk,
+  position: Pos,
+  price: number,
+  qty: number,
+  signed: boolean,
+) {
   const pnl = upnl(position.side, position.entry, price, qty);
   const cost = venueCost(d.settings, position.venue);
   const fee = price * qty * (signed ? cost.taker : cost.maker + cost.slip);
@@ -1145,20 +1545,41 @@ function creditExit(d: Desk, position: Pos, price: number, qty: number, signed: 
   return net;
 }
 
-async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine["tone"], priorReduction?: Reduction) {
+async function flatten(
+  d: Desk,
+  p: Pos,
+  mark: number,
+  why: string,
+  tone: LogLine["tone"],
+  priorReduction?: Reduction,
+) {
   if (!d.positions.some((x) => x.id === p.id)) return;
   const book = d.books[keyOf(p.venue, p.base)];
   const levels = book ? (p.side === "long" ? book.bids : book.asks) : [];
-  const touch = p.side === "long" ? (mark) : mark;
-  const walked = walkBook(p.side === "long" ? "sell" : "buy", p.qty, levels, d.settings.maxSlippage, touch);
+  const touch = p.side === "long" ? mark : mark;
+  const walked = walkBook(
+    p.side === "long" ? "sell" : "buy",
+    p.qty,
+    levels,
+    d.settings.maxSlippage,
+    touch,
+  );
   let px = walked.ok ? walked.vwap : mark;
-  const slipNote = walked.ok ? `slip ${(walked.slip * 100).toFixed(2)}%` : "book walk unknown, last price";
-  let proofPrice: number | null = p.evidence?.paper && walked.ok && book &&
-    Date.now() - book.ts <= 12_000 ? walked.vwap : null;
+  const slipNote = walked.ok
+    ? `slip ${(walked.slip * 100).toFixed(2)}%`
+    : "book walk unknown, last price";
+  let proofPrice: number | null =
+    p.evidence?.paper && walked.ok && book && Date.now() - book.ts <= 12_000
+      ? walked.vwap
+      : null;
   if (d.mode === "LIVE") {
-    const closed = priorReduction ?? await sendReduce(d, p, p.qty);
+    const closed = priorReduction ?? (await sendReduce(d, p, p.qty));
     if ("error" in closed) {
-      log(d, `ERROR close ${p.base} ${closed.error} · local book still shows the position`, "kill");
+      log(
+        d,
+        `ERROR close ${p.base} ${closed.error} · local book still shows the position`,
+        "kill",
+      );
       return;
     }
     if (!(closed.qty > 0)) return;
@@ -1170,7 +1591,11 @@ async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine
       const oldQty = p.qty;
       p.qty = Number((p.qty - closed.qty).toFixed(12));
       p.margin *= p.qty / oldQty;
-      log(d, `EXIT ${p.base} partial exchange close · ${p.qty} remaining`, "warn");
+      log(
+        d,
+        `EXIT ${p.base} partial exchange close · ${p.qty} remaining`,
+        "warn",
+      );
       return;
     }
   }
@@ -1185,7 +1610,40 @@ async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine
   d.lossStreak = streak.streak;
   if (streak.pause) {
     d.pauseUntil = Date.now() + d.settings.pauseMin * 60_000;
-    log(d, `PAUSE ${d.settings.lossStreakPause} losses · ${d.settings.pauseMin} min`, "warn");
+    log(
+      d,
+      `PAUSE ${d.settings.lossStreakPause} losses · ${d.settings.pauseMin} min`,
+      "warn",
+    );
+  }
+  if (p.evidence) {
+    const ts = Date.now();
+    const prior = d.indicationResults.get(p.evidence.key) ?? [];
+    const results = [
+      ...prior.filter((row) => row.ts > ts - EVIDENCE_MAX_AGE_MS),
+      { ts, net },
+    ].slice(-60);
+    d.indicationResults.set(p.evidence.key, results);
+    if (ts - (d.indicationResultsGcAt ?? 0) >= 60_000) {
+      d.indicationResultsGcAt = ts;
+      for (const [key, history] of d.indicationResults) {
+        if ((history.at(-1)?.ts ?? 0) > ts - EVIDENCE_MAX_AGE_MS) continue;
+        d.indicationResults.delete(key);
+        d.indicationPauseUntil.delete(key);
+      }
+    }
+    const pauseMinutes = autoIndicationCooldownMinutes(
+      !lost,
+      results.map((row) => row.net),
+      d.settings.indicationWinPauseMin,
+      d.settings.indicationLossPauseMin,
+      d.settings.autoIndicationPause === 1,
+    );
+    if (pauseMinutes > 0)
+      d.indicationPauseUntil.set(
+        p.evidence.key,
+        ts + indicationCooldownMs(!lost, pauseMinutes, pauseMinutes),
+      );
   }
   if (d.bestPnl === null || net > d.bestPnl) {
     d.bestPnl = net;
@@ -1196,8 +1654,13 @@ async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine
     d.worst = `${p.base} ${p.side} ${net.toFixed(2)} ${why}`;
   }
   d.positions = d.positions.filter((x) => x.id !== p.id);
-  if (lost && p.evidence) d.axisPauseBySet.set(p.evidence.key, d.settings.axisPause);
-  log(d, `EXIT ${p.venue.toUpperCase()} ${p.base} ${p.side} ${net >= 0 ? "+" : ""}${net.toFixed(2)} ${why} · ${slipNote}`, tone);
+  if (lost && p.evidence)
+    d.axisPauseBySet.set(p.evidence.key, d.settings.axisPause);
+  log(
+    d,
+    `EXIT ${p.venue.toUpperCase()} ${p.base} ${p.side} ${net >= 0 ? "+" : ""}${net.toFixed(2)} ${why} · ${slipNote}`,
+    tone,
+  );
   if (net <= -100) {
     const ping = `LOSS ${p.base} ${p.side} ${net.toFixed(2)} · ${why}`;
     d.notes.unshift(ping);
@@ -1209,7 +1672,9 @@ async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine
     if (Number.isFinite(p.entrySpread)) features.spread_bps = p.entrySpread;
     const born = proposeLesson(
       features,
-      d.lessons.filter((l) => l.status === "ACTIVE").map((l) => ({ field: l.field, value: l.value })),
+      d.lessons
+        .filter((l) => l.status === "ACTIVE")
+        .map((l) => ({ field: l.field, value: l.value })),
     );
     if (!born.ok) {
       log(d, `LESSON discarded · ${born.reason}`);
@@ -1229,23 +1694,48 @@ async function flatten(d: Desk, p: Pos, mark: number, why: string, tone: LogLine
       log(d, `LESSON ${p.base} ACTIVE ${born.field} > ${born.value}`, "warn");
     }
   }
-  agent(d, "ALARM", `watching ${d.positions.length}`, d.positions.length ? "run" : "idle");
-  agent(d, "CASHOUT", why === "stop" ? `${p.base} stopped` : `${p.base} ${why}`, tone === "down" ? "down" : "run");
+  agent(
+    d,
+    "ALARM",
+    `watching ${d.positions.length}`,
+    d.positions.length ? "run" : "idle",
+  );
+  agent(
+    d,
+    "CASHOUT",
+    why === "stop" ? `${p.base} stopped` : `${p.base} ${why}`,
+    tone === "down" ? "down" : "run",
+  );
 }
 
 async function takeTier(d: Desk, p: Pos, mark: number) {
-  const frac = p.tier === 0 ? d.settings.tp1Frac : p.tier === 1 ? d.settings.tp2Frac : 1;
+  const frac =
+    p.tier === 0 ? d.settings.tp1Frac : p.tier === 1 ? d.settings.tp2Frac : 1;
   const bookId = p.signedBook;
-  const contract = d.mode === "LIVE" && p.venue === "bingx" && bookId ? await bingxContract(p.base, bookId) : null;
+  const contract =
+    d.mode === "LIVE" && p.venue === "bingx" && bookId
+      ? await bingxContract(p.base, bookId)
+      : null;
   if (contract && "error" in contract) {
     log(d, `ERROR partial ${p.base} ${contract.error}`, "down");
     return;
   }
-  const size = (n: number) => contract ? floorToContract(n, contract) : roundQty(mark, n);
+  const size = (n: number) =>
+    contract ? floorToContract(n, contract) : roundQty(mark, n);
   p.tierTargetQty ??= size(Math.min(p.qty, p.originalQty * frac));
-  const cut0 = size(Math.min(p.qty, Number((p.tierTargetQty - (p.tierFilledQty ?? 0)).toFixed(12))));
-  if (!(cut0 > 0) || cut0 >= p.qty ||
-      (contract && (cut0 + 1e-12 < contract.minQty || p.qty - cut0 + 1e-12 < contract.minQty))) {
+  const cut0 = size(
+    Math.min(
+      p.qty,
+      Number((p.tierTargetQty - (p.tierFilledQty ?? 0)).toFixed(12)),
+    ),
+  );
+  if (
+    !(cut0 > 0) ||
+    cut0 >= p.qty ||
+    (contract &&
+      (cut0 + 1e-12 < contract.minQty ||
+        p.qty - cut0 + 1e-12 < contract.minQty))
+  ) {
     await flatten(d, p, mark, `tier ${p.tier + 1}`, "up");
     return;
   }
@@ -1254,14 +1744,24 @@ async function takeTier(d: Desk, p: Pos, mark: number) {
   if (p.evidence?.paper) {
     const book = d.books[keyOf(p.venue, p.base)];
     if (book && Date.now() - book.ts <= 12_000) {
-      const walk = walkBook(p.side === "long" ? "sell" : "buy", cut, p.side === "long" ? book.bids : book.asks, d.settings.maxSlippage, mark);
+      const walk = walkBook(
+        p.side === "long" ? "sell" : "buy",
+        cut,
+        p.side === "long" ? book.bids : book.asks,
+        d.settings.maxSlippage,
+        mark,
+      );
       if (walk.ok) proofPrice = walk.vwap;
     }
   }
   if (d.mode === "LIVE") {
     const closed = await sendReduce(d, p, cut);
     if ("error" in closed) {
-      log(d, `ERROR partial ${p.base} ${closed.error} · size unchanged`, "down");
+      log(
+        d,
+        `ERROR partial ${p.base} ${closed.error} · size unchanged`,
+        "down",
+      );
       return;
     }
     if (!(closed.qty > 0)) return;
@@ -1285,21 +1785,35 @@ async function takeTier(d: Desk, p: Pos, mark: number) {
     p.tierFilledQty = undefined;
     if (p.tier === 1) p.stop = p.entry;
   }
-  log(d, `CASHOUT ${p.base} tier ${tierNumber} sold ${cut} · ${net >= 0 ? "+" : ""}${net.toFixed(2)} · stop ${p.stop}`, "up");
+  log(
+    d,
+    `CASHOUT ${p.base} tier ${tierNumber} sold ${cut} · ${net >= 0 ? "+" : ""}${net.toFixed(2)} · stop ${p.stop}`,
+    "up",
+  );
   agent(d, "CASHOUT", `${p.base} tier ${p.tier} banked`, "run");
 }
 
-async function sendReduce(d: Desk, p: Pos, qty: number): Promise<Reduction | { error: string }> {
+async function sendReduce(
+  d: Desk,
+  p: Pos,
+  qty: number,
+): Promise<Reduction | { error: string }> {
   if (p.reconcilePending) return { error: "exchange reconciliation pending" };
   if (p.venue === "bingx" && d.keys.bingx) {
     const book = bingxBookOf(d.settings.bingxEnv);
     if (book === "prod") {
-      if (p.signedBook !== book) return { error: "position ownership is unknown" };
+      if (p.signedBook !== book)
+        return { error: "position ownership is unknown" };
       const positions = await bingxPositions(d.keys.bingx, book, p.base);
-      if ("error" in positions) return { error: `position check unavailable: ${positions.error}` };
+      if ("error" in positions)
+        return { error: `position check unavailable: ${positions.error}` };
       const unsettled = positions.rows.filter((row) => row.qty > 0);
-      if (unsettled.length !== 1 || unsettled[0]!.symbol !== `${p.base}-USDT` ||
-          unsettled[0]!.side !== p.side.toUpperCase() || Math.abs(unsettled[0]!.qty - p.qty) > 1e-10) {
+      if (
+        unsettled.length !== 1 ||
+        unsettled[0]!.symbol !== `${p.base}-USDT` ||
+        unsettled[0]!.side !== p.side.toUpperCase() ||
+        Math.abs(unsettled[0]!.qty - p.qty) > 1e-10
+      ) {
         p.reconcilePending = true;
         d.killed = true;
         d.killReason = "production position no longer matches the tracked fill";
@@ -1340,13 +1854,22 @@ function tightenStops(d: Desk, pct: number) {
     if (p.side === "long") p.stop = Math.max(p.stop, mark * (1 - pct));
     else p.stop = Math.min(p.stop, mark * (1 + pct));
   }
-  if (d.positions.length) log(d, `MODE stops tightened to ${(pct * 100).toFixed(0)}% on ${d.positions.length}`, "warn");
+  if (d.positions.length)
+    log(
+      d,
+      `MODE stops tightened to ${(pct * 100).toFixed(0)}% on ${d.positions.length}`,
+      "warn",
+    );
 }
 
 function archiveLessons(d: Desk) {
   const week = 7 * 24 * 3600 * 1000;
   for (const l of d.lessons) {
-    if (l.status === "ACTIVE" && l.blocks === 0 && Date.now() - l.createdTs > week) {
+    if (
+      l.status === "ACTIVE" &&
+      l.blocks === 0 &&
+      Date.now() - l.createdTs > week
+    ) {
       l.status = "ARCHIVED";
       log(d, `LESSON ${l.id} ARCHIVED · blocked nothing for 7 days`);
     }
@@ -1356,9 +1879,19 @@ function archiveLessons(d: Desk) {
 function paintAgents(d: Desk) {
   const mode = modeOf(d);
   if (d.agents.CHIEF.line === "warming up") {
-    agent(d, "CHIEF", d.killed ? "kill switch is on" : `quiet · ${d.mode} · ${mode}`, d.killed ? "down" : "idle");
+    agent(
+      d,
+      "CHIEF",
+      d.killed ? "kill switch is on" : `quiet · ${d.mode} · ${mode}`,
+      d.killed ? "down" : "idle",
+    );
   }
-  agent(d, "ALARM", d.positions.length ? `watching ${d.positions.length}` : "no open positions", d.positions.length ? "run" : "idle");
+  agent(
+    d,
+    "ALARM",
+    d.positions.length ? `watching ${d.positions.length}` : "no open positions",
+    d.positions.length ? "run" : "idle",
+  );
   if (d.agents.CASHOUT.line === "warming up") {
     agent(d, "CASHOUT", "no tier hit", "idle");
   }
@@ -1380,7 +1913,11 @@ async function kill(d: Desk, reason: string) {
   d.killed = true;
   d.killReason = reason;
   d.pendingLive = null;
-  log(d, `KILL SWITCH fired. Reason: ${reason}. Equity: ${equityOf(d).toFixed(2)}`, "kill");
+  log(
+    d,
+    `KILL SWITCH fired. Reason: ${reason}. Equity: ${equityOf(d).toFixed(2)}`,
+    "kill",
+  );
   for (const p of [...d.positions]) {
     const mark = markPx(d, p.venue, p.base) ?? p.entry;
     await flatten(d, p, mark, "kill", "kill");
@@ -1397,7 +1934,10 @@ async function scanArb(d: Desk) {
   if (!d.bingx.ok || !d.bybit.ok) {
     if (Date.now() - d.arbLogAt > 60_000) {
       d.arbLogAt = Date.now();
-      log(d, `ARB idle · ${d.bybit.ok ? "BingX" : "Bybit"} book is not up. No spread is invented.`);
+      log(
+        d,
+        `ARB idle · ${d.bybit.ok ? "BingX" : "Bybit"} book is not up. No spread is invented.`,
+      );
     }
     return;
   }
@@ -1408,19 +1948,36 @@ async function scanArb(d: Desk) {
     if (d.positions.some((p) => p.base === base)) continue;
     const a = d.bingx.quotes[base];
     const b = d.bybit.quotes[base];
-    if (!a || !b || Date.now() - a.ts > 15_000 || Date.now() - b.ts > 15_000) continue;
+    if (!a || !b || Date.now() - a.ts > 15_000 || Date.now() - b.ts > 15_000)
+      continue;
     const plan = arbPlan(a.last, b.last, cost.roundTrip, d.settings.arbMinBps);
     if (!plan) continue;
     const longKey = executionKey(d, plan.cheap, base, "long", "arb", "fixed");
     const shortKey = executionKey(d, plan.rich, base, "short", "arb", "fixed");
-    const axes = [longKey, shortKey].map(key => sequentialOnNets(exactNets(d, key, Date.now()),
-      d.settings.longN, d.settings.shortN, d.settings.lastN, d.settings.minPf, true, d.settings.autoPf === 1));
-    const onPause = [longKey, shortKey].map(key => axisPauseRemaining(d, key)).some(Boolean);
-    if (axes.some(axis => !axis.ok) || onPause) continue;
+    const axes = [longKey, shortKey].map((key) =>
+      sequentialOnNets(
+        exactNets(d, key, Date.now()),
+        d.settings.longN,
+        d.settings.shortN,
+        d.settings.lastN,
+        d.settings.minPf,
+        true,
+        d.settings.autoPf === 1,
+      ),
+    );
+    const onPause = [longKey, shortKey]
+      .map((key) => axisPauseRemaining(d, key))
+      .some(Boolean);
+    if (axes.some((axis) => !axis.ok) || onPause) continue;
     const pairId = `arb${d.seq}`;
     const cheapPx = plan.cheap === "bingx" ? a.last : b.last;
     const richPx = plan.rich === "bingx" ? a.last : b.last;
-    const requested = sizedFraction(d.settings.maxPerTrade, Math.min(...axes.map(axis => axis.passed)), d.settings.volumeRatio * (TYPE_VOLUME.arb / 0.12)) * 0.4;
+    const requested =
+      sizedFraction(
+        d.settings.maxPerTrade,
+        Math.min(...axes.map((axis) => axis.passed)),
+        d.settings.volumeRatio * (TYPE_VOLUME.arb / 0.12),
+      ) * 0.4;
     const margin = Math.max(0, equityOf(d)) * requested * 0.5;
     if (!(margin > 1)) return;
     const openLeg = async (venue: VenueId, side: Side, px0: number) => {
@@ -1445,6 +2002,7 @@ async function scanArb(d: Desk) {
         leverage: d.settings.leverage,
         tier: 0,
         openedTs: Date.now(),
+        maxHoldMs: maxHoldMs(d, base, venue),
         fundingAtEntry: 0,
         fees: fee,
         peak: px,
@@ -1454,8 +2012,12 @@ async function scanArb(d: Desk) {
         baseDist: Math.abs(px - stop),
         trail: "fixed",
         pairId,
-        evidence: { key: executionKey(d, venue, base, side, "arb", "fixed"), paper: true,
-          net: -fee * (1 + d.settings.slipOfFees), valid: true },
+        evidence: {
+          key: executionKey(d, venue, base, side, "arb", "fixed"),
+          paper: true,
+          net: -fee * (1 + d.settings.slipOfFees),
+          valid: true,
+        },
       };
       d.positions.push(pos);
       if (side === "long") d.longs += 1;
@@ -1463,7 +2025,11 @@ async function scanArb(d: Desk) {
     };
     await openLeg(plan.cheap, "long", cheapPx);
     await openLeg(plan.rich, "short", richPx);
-    log(d, `ARB ${base} long ${plan.cheap.toUpperCase()} short ${plan.rich.toUpperCase()} gap ${plan.bps.toFixed(1)}bp need ${plan.need.toFixed(1)}bp`, "up");
+    log(
+      d,
+      `ARB ${base} long ${plan.cheap.toUpperCase()} short ${plan.rich.toUpperCase()} gap ${plan.bps.toFixed(1)}bp need ${plan.need.toFixed(1)}bp`,
+      "up",
+    );
     agent(d, "FLASH", `arb ${base} ${plan.bps.toFixed(1)}bp`, "run");
     return;
   }
@@ -1537,8 +2103,22 @@ function snapshot(): DeskSnapshot {
     agents: AGENTS.map((id) => d.agents[id]!),
     logs: d.logs.slice(0, 24),
     venues: [
-      { id: "bingx", ok: d.bingx.ok, lastTs: d.bingx.lastTs, latencyMs: d.bingx.latencyMs, error: d.bingx.error, last4: d.bingx.last4 },
-      { id: "bybit", ok: d.bybit.ok, lastTs: d.bybit.lastTs, latencyMs: d.bybit.latencyMs, error: d.bybit.error, last4: d.bybit.last4 },
+      {
+        id: "bingx",
+        ok: d.bingx.ok,
+        lastTs: d.bingx.lastTs,
+        latencyMs: d.bingx.latencyMs,
+        error: d.bingx.error,
+        last4: d.bingx.last4,
+      },
+      {
+        id: "bybit",
+        ok: d.bybit.ok,
+        lastTs: d.bybit.lastTs,
+        latencyMs: d.bybit.latencyMs,
+        error: d.bybit.error,
+        last4: d.bybit.last4,
+      },
     ],
     lessons: d.lessons.slice(0, 20),
     skipTop,
@@ -1549,11 +2129,21 @@ function snapshot(): DeskSnapshot {
     lastTickTs: d.lastTickTs,
     settings: d.settings,
     notes,
-    scan: { requested: d.settings.symbolCount, active: d.names.length, evaluated: d.evaluatedNames?.size ?? 0,
-      warmed: d.names.filter((name) => closedMinuteHistory(d.minutes[name] ?? [], Date.now())).length,
+    scan: {
+      requested: d.settings.symbolCount,
+      active: d.names.length,
+      evaluated: d.evaluatedNames?.size ?? 0,
+      warmed: d.names.filter((name) =>
+        closedMinuteHistory(d.minutes[name] ?? [], Date.now()),
+      ).length,
       pending: d.names.filter((name) => !d.scanStatus?.has(name)).length,
-      blocked: d.names.filter((name) => d.scanStatus?.get(name)?.state === "blocked").length,
-      errors: d.names.filter((name) => d.scanStatus?.get(name)?.state === "error").length },
+      blocked: d.names.filter(
+        (name) => d.scanStatus?.get(name)?.state === "blocked",
+      ).length,
+      errors: d.names.filter(
+        (name) => d.scanStatus?.get(name)?.state === "error",
+      ).length,
+    },
     quotes: (d.names.length ? d.names : [...BASES]).map((base) => {
       const b = d.bingx.quotes[base];
       const y = d.bybit.quotes[base];
@@ -1579,22 +2169,42 @@ function fmtPct(n: number | null): string {
   return `${(n * 100).toFixed(2)}%`;
 }
 
-export async function handle(action: Record<string, unknown>): Promise<ActionResult> {
+export async function handle(
+  action: Record<string, unknown>,
+): Promise<ActionResult> {
   ensureTimer();
   const d = desk();
   const kind = String(action.kind ?? "");
   try {
     if (kind === "kill") {
       await kill(d, "red KILL button");
-      return { ok: true, say: "KILL SWITCH fired. Desk is quiet until you type restart.", snapshot: snapshot() };
+      return {
+        ok: true,
+        say: "KILL SWITCH fired. Desk is quiet until you type restart.",
+        snapshot: snapshot(),
+      };
     }
     if (kind === "restart") {
       const phrase = String(action.phrase ?? "");
       if (phrase !== "restart") {
-        return { ok: false, say: 'That is not the restart phrase. Type restart exactly.', snapshot: snapshot() };
+        return {
+          ok: false,
+          say: "That is not the restart phrase. Type restart exactly.",
+          snapshot: snapshot(),
+        };
       }
-      if (d.mode === "LIVE" && d.positions.length) return { ok: false, say: "Reconcile the remaining signed positions before restarting.", snapshot: snapshot() };
-      if (!d.killed) return { ok: false, say: "The desk is already running.", snapshot: snapshot() };
+      if (d.mode === "LIVE" && d.positions.length)
+        return {
+          ok: false,
+          say: "Reconcile the remaining signed positions before restarting.",
+          snapshot: snapshot(),
+        };
+      if (!d.killed)
+        return {
+          ok: false,
+          say: "The desk is already running.",
+          snapshot: snapshot(),
+        };
       d.killed = false;
       d.killReason = "";
       d.mode = "PAPER";
@@ -1603,23 +2213,44 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
       log(d, "MODE restart · PAPER", "up");
       agent(d, "FLASH", "PAPER waiting", "wait");
       agent(d, "CHIEF", "restarted in PAPER", "run");
-      return { ok: true, say: "Desk is back, in PAPER. Nothing is live.", snapshot: snapshot() };
+      return {
+        ok: true,
+        say: "Desk is back, in PAPER. Nothing is live.",
+        snapshot: snapshot(),
+      };
     }
     if ((kind === "keys" || kind === "clear-keys") && d.mode === "LIVE") {
-      return { ok: false, say: "Keys are locked while signed execution is active.", snapshot: snapshot() };
+      return {
+        ok: false,
+        say: "Keys are locked while signed execution is active.",
+        snapshot: snapshot(),
+      };
     }
     if (kind === "keys") {
-      const venue = action.venue === "bybit" ? "bybit" : action.venue === "bingx" ? "bingx" : null;
+      const venue =
+        action.venue === "bybit"
+          ? "bybit"
+          : action.venue === "bingx"
+            ? "bingx"
+            : null;
       const key = String(action.key ?? "").trim();
       const secret = String(action.secret ?? "").trim();
       if (!venue || key.length < 8 || secret.length < 8) {
-        return { ok: false, say: "Key not stored. Venue, key and secret are required.", snapshot: snapshot() };
+        return {
+          ok: false,
+          say: "Key not stored. Venue, key and secret are required.",
+          snapshot: snapshot(),
+        };
       }
       d.keys[venue] = { key, secret };
       const rt = venue === "bingx" ? d.bingx : d.bybit;
       rt.last4 = key.slice(-4);
       log(d, `KEY ${venue.toUpperCase()} stored · last 4 ${rt.last4}`);
-      return { ok: true, say: `${venue} key stored in memory only. Last 4: ${rt.last4}. It is never written to disk here.`, snapshot: snapshot() };
+      return {
+        ok: true,
+        say: `${venue} key stored in memory only. Last 4: ${rt.last4}. It is never written to disk here.`,
+        snapshot: snapshot(),
+      };
     }
     if (kind === "clear-keys") {
       d.keys = {};
@@ -1630,16 +2261,28 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
         d.liveMax = null;
       }
       log(d, "KEY both cleared · PAPER");
-      return { ok: true, say: "Keys cleared. Desk is in PAPER.", snapshot: snapshot() };
+      return {
+        ok: true,
+        say: "Keys cleared. Desk is in PAPER.",
+        snapshot: snapshot(),
+      };
     }
     if (kind === "go-live") {
-      if (d.mode === "LIVE" || d.killed) return { ok: false, say: "The desk must be in active PAPER mode before arming.", snapshot: snapshot() };
+      if (d.mode === "LIVE" || d.killed)
+        return {
+          ok: false,
+          say: "The desk must be in active PAPER mode before arming.",
+          snapshot: snapshot(),
+        };
       const parsed = parseGoLive(String(action.phrase ?? ""));
       if (!parsed.ok) {
         d.pendingLive = null;
         return { ok: false, say: parsed.say, snapshot: snapshot() };
       }
-      if (d.pendingLive === null || Math.abs(d.pendingLive - parsed.amount) > 1e-9) {
+      if (
+        d.pendingLive === null ||
+        Math.abs(d.pendingLive - parsed.amount) > 1e-9
+      ) {
         d.pendingLive = parsed.amount;
         return {
           ok: true,
@@ -1657,28 +2300,66 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
       }
       if (d.positions.length) {
         d.pendingLive = null;
-        return { ok: false, say: "Close open paper positions before switching modes.", snapshot: snapshot() };
+        return {
+          ok: false,
+          say: "Close open paper positions before switching modes.",
+          snapshot: snapshot(),
+        };
       }
       if (!d.keys.bingx) {
         d.pendingLive = null;
-        return { ok: false, say: "A BingX trade key is required for evidence-gated entry.", snapshot: snapshot() };
+        return {
+          ok: false,
+          say: "A BingX trade key is required for evidence-gated entry.",
+          snapshot: snapshot(),
+        };
       }
       const activeKeys = d.keys.bingx;
       const activeBook = bingxBookOf(d.settings.bingxEnv);
       const bal = await readBingxBalance(activeKeys, activeBook);
-      if ("error" in bal || (activeBook === "prod" && !(bal.availableMargin !== null && bal.availableMargin > 0 && bal.equity > 0))) {
+      if (
+        "error" in bal ||
+        (activeBook === "prod" &&
+          !(
+            bal.availableMargin !== null &&
+            bal.availableMargin > 0 &&
+            bal.equity > 0
+          ))
+      ) {
         d.pendingLive = null;
-        const reason = "error" in bal ? bal.error : "available margin is unavailable or zero";
-        return { ok: false, say: `BingX balance unknown (${reason}). We stay in PAPER.`, snapshot: snapshot() };
+        const reason =
+          "error" in bal
+            ? bal.error
+            : "available margin is unavailable or zero";
+        return {
+          ok: false,
+          say: `BingX balance unknown (${reason}). We stay in PAPER.`,
+          snapshot: snapshot(),
+        };
       }
       if (activeBook === "prod") {
-        const [positions, orders] = await Promise.all([bingxPositions(activeKeys, activeBook), bingxOpenOrders(activeKeys, activeBook)]);
-        if ("error" in positions || "error" in orders || positions.rows.some((row) => row.qty > 0) || orders.count > 0) {
+        const [positions, orders] = await Promise.all([
+          bingxPositions(activeKeys, activeBook),
+          bingxOpenOrders(activeKeys, activeBook),
+        ]);
+        if (
+          "error" in positions ||
+          "error" in orders ||
+          positions.rows.some((row) => row.qty > 0) ||
+          orders.count > 0
+        ) {
           d.pendingLive = null;
-          return { ok: false, say: "Production readiness requires a verified flat account and no open orders.", snapshot: snapshot() };
+          return {
+            ok: false,
+            say: "Production readiness requires a verified flat account and no open orders.",
+            snapshot: snapshot(),
+          };
         }
       }
-      log(d, `BINGX ${activeBook === "x02" ? "x02 simulated" : "real"} equity ${bal.equity.toFixed(2)}`);
+      log(
+        d,
+        `BINGX ${activeBook === "x02" ? "x02 simulated" : "real"} equity ${bal.equity.toFixed(2)}`,
+      );
       if (d.keys.bybit) {
         const perm = await bybitSigned<{ result?: unknown }>({
           keys: d.keys.bybit,
@@ -1687,7 +2368,11 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
         });
         if ("error" in perm) {
           d.pendingLive = null;
-          return { ok: false, say: `Bybit permission check unknown (${perm.error}). We stay in PAPER.`, snapshot: snapshot() };
+          return {
+            ok: false,
+            say: `Bybit permission check unknown (${perm.error}). We stay in PAPER.`,
+            snapshot: snapshot(),
+          };
         }
         const blob = JSON.stringify(perm.json);
         if (/Withdraw/i.test(blob) || /AccountTransfer/i.test(blob)) {
@@ -1701,25 +2386,51 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
           };
         }
       }
-      if (d.positions.length || d.keys.bingx !== activeKeys || bingxBookOf(d.settings.bingxEnv) !== activeBook ||
-          d.pendingLive !== parsed.amount || d.mode !== "PAPER" || d.killed) {
+      if (
+        d.positions.length ||
+        d.keys.bingx !== activeKeys ||
+        bingxBookOf(d.settings.bingxEnv) !== activeBook ||
+        d.pendingLive !== parsed.amount ||
+        d.mode !== "PAPER" ||
+        d.killed
+      ) {
         d.pendingLive = null;
-        return { ok: false, say: "Desk state changed while verifying the venue. Check the desk before arming.", snapshot: snapshot() };
+        return {
+          ok: false,
+          say: "Desk state changed while verifying the venue. Check the desk before arming.",
+          snapshot: snapshot(),
+        };
       }
       d.mode = "LIVE";
       d.liveMax = parsed.amount;
       d.pendingLive = null;
-      d.cash = Math.min(d.cash, parsed.amount, activeBook === "prod" ? bal.availableMargin! : Infinity);
+      d.cash = Math.min(
+        d.cash,
+        parsed.amount,
+        activeBook === "prod" ? bal.availableMargin! : Infinity,
+      );
       d.dayStart = d.cash;
-      const where = bingxBookOf(d.settings.bingxEnv) === "x02" ? "x02 simulated" : "real BingX";
+      const where =
+        bingxBookOf(d.settings.bingxEnv) === "x02"
+          ? "x02 simulated"
+          : "real BingX";
       log(d, `MODE LIVE cap $${parsed.amount} · ${where}`, "up");
       agent(d, "CHIEF", `LIVE cap $${parsed.amount}`, "run");
-      return { ok: true, say: `LIVE. The desk will not size above $${parsed.amount}. It still cannot withdraw.`, snapshot: snapshot() };
+      return {
+        ok: true,
+        say: `LIVE. The desk will not size above $${parsed.amount}. It still cannot withdraw.`,
+        snapshot: snapshot(),
+      };
     }
     if (kind === "settings") {
       const next = { ...d.settings };
       const raw = action.values;
-      if (!raw || typeof raw !== "object") return { ok: false, say: "Settings payload unknown.", snapshot: snapshot() };
+      if (!raw || typeof raw !== "object")
+        return {
+          ok: false,
+          say: "Settings payload unknown.",
+          snapshot: snapshot(),
+        };
       for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
         if (k in next && typeof v === "number" && Number.isFinite(v)) {
           (next as unknown as Record<string, number>)[k] = v;
@@ -1727,34 +2438,73 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
       }
       const clamped = clampSettings(next);
       if (d.mode === "LIVE" && clamped.bingxEnv !== d.settings.bingxEnv) {
-        return { ok: false, say: "The BingX book is locked during signed execution.", snapshot: snapshot() };
+        return {
+          ok: false,
+          say: "The BingX book is locked during signed execution.",
+          snapshot: snapshot(),
+        };
       }
-      if (d.mode === "PAPER" && d.trades === 0 && d.positions.length === 0 && clamped.paperEquity !== d.settings.paperEquity) {
+      if (
+        d.mode === "PAPER" &&
+        d.trades === 0 &&
+        d.positions.length === 0 &&
+        clamped.paperEquity !== d.settings.paperEquity
+      ) {
         d.cash = clamped.paperEquity;
         d.dayStart = clamped.paperEquity;
         d.equityCurve = [{ t: Date.now(), e: clamped.paperEquity }];
       } else if (clamped.paperEquity !== d.settings.paperEquity) {
         clamped.paperEquity = d.settings.paperEquity;
       }
-      if (clamped.rankMode !== d.settings.rankMode || clamped.bingxEnv !== d.settings.bingxEnv) d.namesAt = 0;
+      if (
+        clamped.rankMode !== d.settings.rankMode ||
+        clamped.bingxEnv !== d.settings.bingxEnv
+      )
+        d.namesAt = 0;
       d.settings = clamped;
       log(d, "SETTINGS updated by you");
-      return { ok: true, say: "Settings saved. Agents cannot change them.", snapshot: snapshot() };
+      return {
+        ok: true,
+        say: "Settings saved. Agents cannot change them.",
+        snapshot: snapshot(),
+      };
     }
     if (kind === "tests") {
       const tests = runSelfTests();
       const failed = tests.filter((t) => !t.pass).length;
-      log(d, failed ? `TEST ${failed} FAIL` : `TEST ${tests.length} PASS`, failed ? "down" : "up");
-      return { ok: failed === 0, say: failed ? `${failed} failed. Fix before live.` : "All rule tests passed.", tests, snapshot: snapshot() };
+      log(
+        d,
+        failed ? `TEST ${failed} FAIL` : `TEST ${tests.length} PASS`,
+        failed ? "down" : "up",
+      );
+      return {
+        ok: failed === 0,
+        say: failed
+          ? `${failed} failed. Fix before live.`
+          : "All rule tests passed.",
+        tests,
+        snapshot: snapshot(),
+      };
     }
     if (kind === "report") {
-      return { ok: true, say: "Report is from the in-memory book only.", report: report(snapshot()), snapshot: snapshot() };
+      return {
+        ok: true,
+        say: "Report is from the in-memory book only.",
+        report: report(snapshot()),
+        snapshot: snapshot(),
+      };
     }
     if (kind === "sim") {
       const next = { ...d.settings };
       if (action.values && typeof action.values === "object") {
-        for (const [k, v] of Object.entries(action.values as Record<string, unknown>)) {
-          if (Object.hasOwn(next, k) && typeof v === "number" && Number.isFinite(v)) {
+        for (const [k, v] of Object.entries(
+          action.values as Record<string, unknown>,
+        )) {
+          if (
+            Object.hasOwn(next, k) &&
+            typeof v === "number" &&
+            Number.isFinite(v)
+          ) {
             (next as unknown as Record<string, number>)[k] = v;
           }
         }
@@ -1764,19 +2514,39 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
       const { runSimAsync } = await import("./sim");
       const { rankModeOf, rankLabel } = await import("./universe");
       const mode = rankModeOf(s.rankMode);
-      const hist = await loadSwapHistory({ symbolCount: s.symbolCount, rankMode: mode, forwardDays: s.forwardDays, preHistoryDays: s.preHistoryDays, includePack: false });
-      if ("error" in hist) return { ok: false, say: hist.error, snapshot: snapshot() };
+      const hist = await loadSwapHistory({
+        symbolCount: s.symbolCount,
+        rankMode: mode,
+        forwardDays: s.forwardDays,
+        preHistoryDays: s.preHistoryDays,
+        includePack: false,
+      });
+      if ("error" in hist)
+        return { ok: false, say: hist.error, snapshot: snapshot() };
       const sim = await runSimAsync({
         ...hist,
         entryPolicy: "evidence",
         symbolScoped: true,
         baseShortNs: BASE_SHORT_NS,
         stageWindows: stageGridOf(s),
-        evidence: { ...REPLAY_EVIDENCE, history: s.evidenceHistory, last: s.evidenceLast, autoPf: s.autoPf === 1 },
+        evidence: {
+          ...REPLAY_EVIDENCE,
+          history: s.evidenceHistory,
+          last: s.evidenceLast,
+          autoPf: s.autoPf === 1,
+        },
         blockPauseBars: s.blockPauseBars,
+        indicationWinPauseMin: s.indicationWinPauseMin,
+        indicationLossPauseMin: s.indicationLossPauseMin,
+        autoIndicationPause: s.autoIndicationPause === 1,
+        maxHoldMin: s.maxHoldMin,
+        holdMin: s.holdMin,
+        autoMaxHold: s.autoMaxHold === 1,
         researchSignals: s.researchSignals === 1,
         crossProjectSignals: s.crossProjectSignals === 1,
-        positionRanges: (["Micro", "Minimal", "Short", "LowRange"] as const).filter(range => s[`replay${range}`] === 1),
+        positionRanges: (
+          ["Micro", "Minimal", "Short", "LowRange"] as const
+        ).filter((range) => s[`replay${range}`] === 1),
         researchPositions: s.researchPositions === 1,
         autoHold: s.replayAutoHold > 0,
         autoHoldLocal: s.replayAutoHold === 2,
@@ -1793,6 +2563,7 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
         taker: Math.max(s.bingxTaker, s.bybitTaker),
         slipOfFees: s.slipOfFees,
         minPf: s.minPf,
+        stepPf: stepPfRulesFromSettings(s),
         pfOrderRatio: s.pfOrderRatio,
         volumeRatio: s.volumeRatio,
         axisVolume: s.axisVolume,
@@ -1822,8 +2593,10 @@ export async function handle(action: Record<string, unknown>): Promise<ActionRes
 
 function report(s: DeskSnapshot): string {
   const mult = s.dayStart ? (s.equity / s.dayStart).toFixed(3) : "unknown";
-  const wr = s.winRate === null ? "unknown" : `${(s.winRate * 100).toFixed(1)}%`;
-  const skips = s.skipTop.map((x) => `${x.reason} (${x.count})`).join("; ") || "none yet";
+  const wr =
+    s.winRate === null ? "unknown" : `${(s.winRate * 100).toFixed(1)}%`;
+  const skips =
+    s.skipTop.map((x) => `${x.reason} (${x.count})`).join("; ") || "none yet";
   const lessons = s.lessons.filter((l) => l.status === "ACTIVE").length;
   return [
     `${s.mode} · Morning report · ${new Date().toISOString().slice(0, 10)}`,
