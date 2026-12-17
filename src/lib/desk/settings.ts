@@ -1,7 +1,17 @@
-import { DEFAULT_MIN_PF, EXEC_END_SHORT_N, DEFAULT_PREHISTORY_DAYS, EVIDENCE_WINDOWS, EXEC_SHORT_N, MAX_EVIDENCE_WINDOW, MAX_PREHISTORY_DAYS, REPLAY_MAX_STOP_RATE } from "./evidence";
-import type { Settings, VenueId } from "./types";
-import { positionCostRate, snapStep } from "./coords";
-import { RANK_LABELS } from "./universe";
+import {
+  DEFAULT_MIN_PF,
+  EXEC_END_SHORT_N,
+  DEFAULT_PREHISTORY_DAYS,
+  EVIDENCE_WINDOWS,
+  EXEC_SHORT_N,
+  MAX_EVIDENCE_WINDOW,
+  MAX_PREHISTORY_DAYS,
+  REPLAY_MAX_STOP_RATE,
+} from "./evidence.ts";
+import type { Settings, VenueId } from "./types.ts";
+import { positionCostRate, snapStep } from "./coords.ts";
+import { RANK_LABELS } from "./universe.ts";
+import { stepPfRulesFromSettings } from "./step-pf.ts";
 
 /** Hard constants. Agents never write this object. Lessons can only tighten checks. */
 export const DEFAULT_SETTINGS: Settings = {
@@ -27,12 +37,25 @@ export const DEFAULT_SETTINGS: Settings = {
   maxSpreadBps: 8,
   gate: 0.72,
   holdMin: 6,
+  maxHoldMin: 240,
+  autoMaxHold: 1,
+  indicationWinPauseMin: 2,
+  indicationLossPauseMin: 15,
+  autoIndicationPause: 1,
   bingxTaker: 0.0005,
   bingxMaker: 0.0002,
   bybitTaker: 0.00055,
   bybitMaker: 0.0002,
   slipOfFees: 0.2,
   minPf: DEFAULT_MIN_PF,
+  stepPfEnabled: 1,
+  stepPfMode: 0,
+  stepPfRatio: 0.2,
+  stepPfMax: 2,
+  stepPfMaxStepPct: 3.5,
+  stepPfAutoRatio: 4,
+  stepPfByStep: "{}",
+  stepPfBySlRatio: "{}",
   pfOrderRatio: 4,
   volumeRatio: 0.12,
   axisVolume: 0.42,
@@ -107,7 +130,7 @@ export const REPLAY_COORDINATION_PRESETS = {
     ...replayPresetBase,
     replayAutoHold: 1,
     replayExecAligned: 1,
-    replayQualificationSlip: .5,
+    replayQualificationSlip: 0.5,
   },
 } as const;
 
@@ -116,7 +139,8 @@ export const FEE_RATE: Record<"bybit" | "bingx", number> = {
   bingx: 0.0005,
 };
 
-export const PASS_HASH = "e703f69855bb6b6e47158d174ed7e752f169c50222b16ff015f63d7f7f8d853c";
+export const PASS_HASH =
+  "e703f69855bb6b6e47158d174ed7e752f169c50222b16ff015f63d7f7f8d853c";
 
 export const SETTING_KEYS = Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[];
 
@@ -141,12 +165,33 @@ export function clampSettings(next: Settings): Settings {
   s.maxSpreadBps = clamp(s.maxSpreadBps, 2, 20);
   s.gate = clamp(s.gate, 0.5, 0.95);
   s.holdMin = clamp(s.holdMin, 1, 48);
+  s.maxHoldMin = Math.round(clamp(s.maxHoldMin, s.holdMin, 1440));
+  s.autoMaxHold = Math.round(clamp(s.autoMaxHold, 0, 1));
+  s.indicationWinPauseMin = Math.round(clamp(s.indicationWinPauseMin, 0, 240));
+  s.indicationLossPauseMin = Math.round(
+    clamp(s.indicationLossPauseMin, 0, 1440),
+  );
+  s.autoIndicationPause = Math.round(clamp(s.autoIndicationPause, 0, 1));
   s.bingxTaker = clamp(s.bingxTaker, 0.0001, 0.001);
   s.bingxMaker = clamp(s.bingxMaker, 0, 0.0006);
   s.bybitTaker = clamp(s.bybitTaker, 0.0001, 0.001);
   s.bybitMaker = clamp(s.bybitMaker, 0, 0.0006);
   s.slipOfFees = clamp(s.slipOfFees, 0, 0.5);
   s.minPf = clamp(s.minPf, 1.01, 2.5);
+  s.stepPfEnabled = Math.round(clamp(s.stepPfEnabled, 0, 1));
+  s.stepPfMode = Math.round(clamp(s.stepPfMode, 0, 1));
+  s.stepPfRatio = snapStep(clamp(s.stepPfRatio, 0.1, 1.5), 0.1, 1.5, 0.05);
+  s.stepPfMax = snapStep(clamp(s.stepPfMax, 1, 2), 1, 2, 0.01);
+  s.stepPfMaxStepPct = snapStep(
+    clamp(s.stepPfMaxStepPct, 0.1, 100),
+    0.1,
+    100,
+    0.1,
+  );
+  s.stepPfAutoRatio = snapStep(clamp(s.stepPfAutoRatio, 1, 10), 1, 10, 1);
+  const stepPfRules = stepPfRulesFromSettings(s);
+  s.stepPfByStep = JSON.stringify(stepPfRules.byStep ?? {});
+  s.stepPfBySlRatio = JSON.stringify(stepPfRules.bySlRatio ?? {});
   s.pfOrderRatio = snapStep(clamp(s.pfOrderRatio, 1, 10), 1, 10, 1);
   s.volumeRatio = clamp(s.volumeRatio, 0, 0.6);
   s.axisVolume = clamp(s.axisVolume, 0.2, 0.6);
@@ -154,29 +199,44 @@ export function clampSettings(next: Settings): Settings {
   s.longN = snapStep(s.longN, 8, 48, 4);
   s.shortN = snapStep(s.shortN, 6, 12, 3);
   s.lastN = snapStep(s.lastN, 1, 6, 1);
-  s.evidenceHistory = Math.round(clamp(s.evidenceHistory, 12, MAX_EVIDENCE_WINDOW));
+  s.evidenceHistory = Math.round(
+    clamp(s.evidenceHistory, 12, MAX_EVIDENCE_WINDOW),
+  );
   s.evidenceLast = Math.round(clamp(s.evidenceLast, 12, MAX_EVIDENCE_WINDOW));
-  for (const key of ["stageMainLong", "stageMainShort", "stageRealLong", "stageRealShort", "stageExecLong"] as const) {
+  for (const key of [
+    "stageMainLong",
+    "stageMainShort",
+    "stageRealLong",
+    "stageRealShort",
+    "stageExecLong",
+  ] as const) {
     s[key] = snapStep(s[key], 0, 60, 5);
   }
   s.execShortN = EXEC_SHORT_N;
   s.autoPf = Math.round(clamp(s.autoPf, 0, 1));
-  for (const key of ["replayMicro", "replayMinimal", "replayShort", "replayLowRange"] as const) {
+  for (const key of [
+    "replayMicro",
+    "replayMinimal",
+    "replayShort",
+    "replayLowRange",
+  ] as const) {
     s[key] = Math.round(clamp(s[key], 0, 1));
   }
   s.crossProjectSignals = Math.round(clamp(s.crossProjectSignals, 0, 1));
   s.researchSignals = Math.round(clamp(s.researchSignals, 0, 1));
   s.researchPositions = Math.round(clamp(s.researchPositions, 0, 1));
-  s.replayStopCap = clamp(s.replayStopCap, .01, .12);
+  s.replayStopCap = clamp(s.replayStopCap, 0.01, 0.12);
   s.replayAutoHold = Math.round(clamp(s.replayAutoHold, 0, 2));
   s.replayHoldCapBars = Math.round(clamp(s.replayHoldCapBars, 0, 36));
   s.replayTightTpHoldBars = Math.round(clamp(s.replayTightTpHoldBars, 0, 36));
   s.replayTightTpAtr = clamp(s.replayTightTpAtr, 1, 5);
-  s.replayCostBuffer = clamp(s.replayCostBuffer, 0, .5);
+  s.replayCostBuffer = clamp(s.replayCostBuffer, 0, 0.5);
   s.replayExecAligned = Math.round(clamp(s.replayExecAligned, 0, 2));
   s.replayDirectionalBlock = Math.round(clamp(s.replayDirectionalBlock, 0, 1));
   s.replayExecConfirmN = EXEC_END_SHORT_N;
-  s.replayTightTpEqualVolume = Math.round(clamp(s.replayTightTpEqualVolume, 0, 1));
+  s.replayTightTpEqualVolume = Math.round(
+    clamp(s.replayTightTpEqualVolume, 0, 1),
+  );
   s.replayTightTpCostFloor = Math.round(clamp(s.replayTightTpCostFloor, 0, 1));
   s.replayQualificationSlip = clamp(s.replayQualificationSlip, 0, 1);
   s.blockPauseBars = Math.round(clamp(s.blockPauseBars, 0, 60));
@@ -191,13 +251,18 @@ export function clampSettings(next: Settings): Settings {
   s.symbolCount = Math.round(clamp(s.symbolCount, 8, 120));
   s.rankMode = Math.round(clamp(s.rankMode, 0, 3));
   s.forwardDays = Math.round(clamp(s.forwardDays, 3, 14));
-  s.preHistoryDays = Math.round(clamp(s.preHistoryDays, 14, MAX_PREHISTORY_DAYS));
+  s.preHistoryDays = Math.round(
+    clamp(s.preHistoryDays, 14, MAX_PREHISTORY_DAYS),
+  );
   s.posNeed = Math.round(clamp(s.posNeed, 2, 4));
   s.bingxEnv = Math.round(clamp(s.bingxEnv, 0, 1));
   return s;
 }
 
-export function venueCost(s: Settings, venue: VenueId): { taker: number; maker: number; slip: number; roundTrip: number } {
+export function venueCost(
+  s: Settings,
+  venue: VenueId,
+): { taker: number; maker: number; slip: number; roundTrip: number } {
   const taker = venue === "bingx" ? s.bingxTaker : s.bybitTaker;
   const maker = venue === "bingx" ? s.bingxMaker : s.bybitMaker;
   const roundTrip = positionCostRate(taker, maker, s.slipOfFees);
@@ -219,7 +284,15 @@ export interface SliderSpec {
   group: "Risk" | "Windows" | "Universe" | "Costs";
 }
 
-function slider(key: keyof Settings, label: string, min: number, max: number, step: number, digits: number, group: SliderSpec["group"]): SliderSpec {
+function slider(
+  key: keyof Settings,
+  label: string,
+  min: number,
+  max: number,
+  step: number,
+  digits: number,
+  group: SliderSpec["group"],
+): SliderSpec {
   return { key, label, min, max, step, digits, group };
 }
 
@@ -246,41 +319,268 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("tp1Frac", "TP1 fraction", 0.2, 0.5, 0.01, 2, "Risk"),
   slider("tp2Frac", "TP2 fraction", 0.2, 0.5, 0.01, 2, "Risk"),
   slider("holdMin", "Hold minutes", 1, 48, 1, 0, "Risk"),
+  slider("maxHoldMin", "Maximum hold minutes", 6, 1440, 1, 0, "Risk"),
+  slider("autoMaxHold", "Auto-calculate maximum hold", 0, 1, 1, 0, "Risk"),
+  slider(
+    "indicationWinPauseMin",
+    "Indication pause after win (minutes)",
+    0,
+    240,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "indicationLossPauseMin",
+    "Indication pause after loss (minutes)",
+    0,
+    1440,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "autoIndicationPause",
+    "Auto-adjust pauses after 12 lane closes",
+    0,
+    1,
+    1,
+    0,
+    "Windows",
+  ),
   slider("blindExitS", "Blind exit seconds", 2, 15, 1, 0, "Risk"),
   slider("cancelUnfilledS", "Cancel unfilled seconds", 1, 12, 1, 0, "Risk"),
   slider("maxSlippage", "Max slippage", 0.002, 0.04, 0.002, 3, "Risk"),
   slider("longN", "Long window", 8, 48, 4, 0, "Windows"),
   slider("shortN", "Axis short window", 6, 12, 3, 0, "Windows"),
   slider("lastN", "Last window", 1, 6, 1, 0, "Windows"),
-  slider("evidenceHistory", "Evidence older closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
-  slider("evidenceLast", "Evidence recent closes", 12, MAX_EVIDENCE_WINDOW, 1, 0, "Windows"),
-  slider("stageMainLong", "Main extra Long branch (0 off)", 0, 60, 5, 0, "Windows"),
-  slider("stageMainShort", "Main extra Short branch (0 off)", 0, 60, 5, 0, "Windows"),
-  slider("stageRealLong", "Real extra Long branch (0 off)", 0, 60, 5, 0, "Windows"),
-  slider("stageRealShort", "Real extra Short branch (0 off)", 0, 60, 5, 0, "Windows"),
-  slider("stageExecLong", "Exec extra Long branch (0 off)", 0, 60, 5, 0, "Windows"),
+  slider(
+    "evidenceHistory",
+    "Evidence older closes",
+    12,
+    MAX_EVIDENCE_WINDOW,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "evidenceLast",
+    "Evidence recent closes",
+    12,
+    MAX_EVIDENCE_WINDOW,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "stageMainLong",
+    "Main extra Long branch (0 off)",
+    0,
+    60,
+    5,
+    0,
+    "Windows",
+  ),
+  slider(
+    "stageMainShort",
+    "Main extra Short branch (0 off)",
+    0,
+    60,
+    5,
+    0,
+    "Windows",
+  ),
+  slider(
+    "stageRealLong",
+    "Real extra Long branch (0 off)",
+    0,
+    60,
+    5,
+    0,
+    "Windows",
+  ),
+  slider(
+    "stageRealShort",
+    "Real extra Short branch (0 off)",
+    0,
+    60,
+    5,
+    0,
+    "Windows",
+  ),
+  slider(
+    "stageExecLong",
+    "Exec extra Long branch (0 off)",
+    0,
+    60,
+    5,
+    0,
+    "Windows",
+  ),
   slider("autoPf", "Auto PF sample adjustment", 0, 1, 1, 0, "Windows"),
   slider("replayMicro", "Replay Micro positions", 0, 1, 1, 0, "Windows"),
   slider("replayMinimal", "Replay Minimal positions", 0, 1, 1, 0, "Windows"),
-  slider("replayLowRange", "Replay Low-Range candidates", 0, 1, 1, 0, "Windows"),
+  slider(
+    "replayLowRange",
+    "Replay Low-Range candidates",
+    0,
+    1,
+    1,
+    0,
+    "Windows",
+  ),
   slider("replayShort", "Replay Short positions", 0, 1, 1, 0, "Windows"),
-  slider("crossProjectSignals", "Cross-project candidate signals in replay", 0, 1, 1, 0, "Windows"),
-  slider("researchSignals", "Experimental signals in replay", 0, 1, 1, 0, "Windows"),
-  slider("researchPositions", "Experimental stop, target and trail grid", 0, 1, 1, 0, "Windows"),
-  slider("replayStopCap", "Replay initial stop cap", .01, .12, .005, 3, "Windows"),
-  slider("replayAutoHold", "Auto hold 0 native, 1 wide, 2 near native", 0, 2, 1, 0, "Windows"),
-  slider("replayHoldCapBars", "Replay hold cap bars (0 native)", 0, 36, 1, 0, "Windows"),
-  slider("replayTightTpHoldBars", "Tight target hold cap bars (0 native)", 0, 36, 1, 0, "Windows"),
-  slider("replayTightTpAtr", "Tight target threshold in ATR", 1, 5, .1, 1, "Windows"),
-  slider("replayCostBuffer", "Extra validation slippage of fees", 0, .5, .05, 2, "Costs"),
-  slider("replayExecAligned", "Exec ranking 0 native, 1 prefer, 2 require", 0, 2, 1, 0, "Windows"),
-  slider("replayDirectionalBlock", "Independent Block history by direction", 0, 1, 1, 0, "Windows"),
-  slider("replayTightTpEqualVolume", "Raise tight-target weight to common ratio", 0, 1, 1, 0, "Windows"),
-  slider("replayTightTpCostFloor", "Raise tight-target distances to fee floor", 0, 1, 1, 0, "Windows"),
-  slider("replayQualificationSlip", "Minimum qualification slippage of fees", 0, 1, .05, 2, "Costs"),
+  slider(
+    "crossProjectSignals",
+    "Cross-project candidate signals in replay",
+    0,
+    1,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "researchSignals",
+    "Experimental signals in replay",
+    0,
+    1,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "researchPositions",
+    "Experimental stop, target and trail grid",
+    0,
+    1,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "replayStopCap",
+    "Replay initial stop cap",
+    0.01,
+    0.12,
+    0.005,
+    3,
+    "Windows",
+  ),
+  slider(
+    "replayAutoHold",
+    "Auto hold 0 native, 1 wide, 2 near native",
+    0,
+    2,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "replayHoldCapBars",
+    "Replay hold cap bars (0 native)",
+    0,
+    36,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "replayTightTpHoldBars",
+    "Tight target hold cap bars (0 native)",
+    0,
+    36,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "replayTightTpAtr",
+    "Tight target threshold in ATR",
+    1,
+    5,
+    0.1,
+    1,
+    "Windows",
+  ),
+  slider(
+    "replayCostBuffer",
+    "Extra validation slippage of fees",
+    0,
+    0.5,
+    0.05,
+    2,
+    "Costs",
+  ),
+  slider(
+    "replayExecAligned",
+    "Exec ranking 0 native, 1 prefer, 2 require",
+    0,
+    2,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "replayDirectionalBlock",
+    "Independent Block history by direction",
+    0,
+    1,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "replayTightTpEqualVolume",
+    "Raise tight-target weight to common ratio",
+    0,
+    1,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "replayTightTpCostFloor",
+    "Raise tight-target distances to fee floor",
+    0,
+    1,
+    1,
+    0,
+    "Windows",
+  ),
+  slider(
+    "replayQualificationSlip",
+    "Minimum qualification slippage of fees",
+    0,
+    1,
+    0.05,
+    2,
+    "Costs",
+  ),
   slider("blockPauseBars", "Replay loss pause bars", 0, 60, 1, 0, "Windows"),
   slider("posNeed", "Last 1–4 windows that must pass", 2, 4, 1, 0, "Windows"),
   slider("minPf", "Min profit factor", 1.01, 2.5, 0.01, 2, "Windows"),
+  slider("stepPfEnabled", "TP-step PF floor enabled", 0, 1, 1, 0, "Windows"),
+  slider("stepPfMode", "TP-step PF mode (0 auto, 1 manual)", 0, 1, 1, 0, "Windows"),
+  slider(
+    "stepPfRatio",
+    "TP-step PF slope per 1% target",
+    0.1,
+    1.5,
+    0.05,
+    2,
+    "Windows",
+  ),
+  slider("stepPfMax", "TP-step PF cap", 1, 2, 0.01, 2, "Windows"),
+  slider(
+    "stepPfMaxStepPct",
+    "TP-step distance cap (%)",
+    0.1,
+    100,
+    0.1,
+    1,
+    "Windows",
+  ),
+  slider("stepPfAutoRatio", "TP-step PF strength", 1, 10, 1, 0, "Windows"),
   slider("pfOrderRatio", "PF / orders ratio", 1, 10, 1, 0, "Windows"),
   slider("trailMode", "Trail mode 0–3", 0, 3, 1, 0, "Windows"),
   slider("trailDyn", "Dynamic trail", 0.1, 0.8, 0.1, 1, "Windows"),
@@ -289,7 +589,15 @@ export const RISK_SLIDERS: SliderSpec[] = [
   slider("rankMode", "Order symbols by", 0, 3, 1, 0, "Universe"),
   slider("bingxEnv", "BingX book", 0, 1, 1, 0, "Universe"),
   slider("forwardDays", "Forward days", 3, 14, 1, 0, "Universe"),
-  slider("preHistoryDays", "Replay prehistory days", 14, MAX_PREHISTORY_DAYS, 1, 0, "Universe"),
+  slider(
+    "preHistoryDays",
+    "Replay prehistory days",
+    14,
+    MAX_PREHISTORY_DAYS,
+    1,
+    0,
+    "Universe",
+  ),
   slider("volumeRatio", "Volume ratio", 0, 0.6, 0.01, 2, "Universe"),
   slider("slipOfFees", "Slippage of fees", 0, 0.5, 0.01, 2, "Costs"),
   slider("bingxTaker", "BingX taker", 0.0001, 0.001, 0.0001, 4, "Costs"),
@@ -300,8 +608,10 @@ export const RISK_SLIDERS: SliderSpec[] = [
 ];
 
 export function formatSlider(spec: SliderSpec, value: number): string {
-  if (spec.key === "rankMode") return RANK_LABELS[Math.round(value)] ?? RANK_LABELS[0];
-  if (spec.key === "bingxEnv") return Math.round(value) >= 1 ? "x02 simulated" : "real BingX";
+  if (spec.key === "rankMode")
+    return RANK_LABELS[Math.round(value)] ?? RANK_LABELS[0];
+  if (spec.key === "bingxEnv")
+    return Math.round(value) >= 1 ? "x02 simulated" : "real BingX";
   if (spec.digits === 0) return String(Math.round(value));
   return value.toFixed(spec.digits);
 }

@@ -1,4 +1,13 @@
-export const BASES = ["BTC", "ETH", "SOL", "DOGE", "XRP", "SUI", "AVAX", "LINK"] as const;
+export const BASES = [
+  "BTC",
+  "ETH",
+  "SOL",
+  "DOGE",
+  "XRP",
+  "SUI",
+  "AVAX",
+  "LINK",
+] as const;
 /** Any USDT-perp name. The eight majors in BASES are always kept. */
 export type Base = string;
 export type VenueId = "bybit" | "bingx";
@@ -39,6 +48,11 @@ export interface Settings {
   maxSpreadBps: number;
   gate: number;
   holdMin: number;
+  maxHoldMin: number;
+  autoMaxHold: number;
+  indicationWinPauseMin: number;
+  indicationLossPauseMin: number;
+  autoIndicationPause: number;
   bingxTaker: number;
   bingxMaker: number;
   bybitTaker: number;
@@ -46,6 +60,14 @@ export interface Settings {
   /** Slippage as a fraction of (taker + maker). 0.2 = 20%. */
   slipOfFees: number;
   minPf: number;
+  stepPfEnabled: number;
+  stepPfMode: number;
+  stepPfRatio: number;
+  stepPfMax: number;
+  stepPfMaxStepPct: number;
+  stepPfAutoRatio: number;
+  stepPfByStep: string;
+  stepPfBySlRatio: string;
   /** 1–10. Default 4 weighs profit factor four times the order-count term. */
   pfOrderRatio: number;
   volumeRatio: number;
@@ -216,7 +238,15 @@ export interface DeskSnapshot {
   lastTickTs: number;
   settings: Settings;
   notes: string[];
-  scan?: { requested: number; active: number; evaluated: number; warmed: number; pending?: number; blocked?: number; errors?: number };
+  scan?: {
+    requested: number;
+    active: number;
+    evaluated: number;
+    warmed: number;
+    pending?: number;
+    blocked?: number;
+    errors?: number;
+  };
   quotes: QuoteRow[];
 }
 
@@ -291,6 +321,7 @@ export interface SimLane {
   block?: {
     qualified: boolean;
     reason: string;
+    stepPfFloor?: number;
     baseShortN?: number;
     baseRequired?: number;
     baseValidationAdmissions?: number;
@@ -309,11 +340,29 @@ export interface SimLane {
     axisCoordination?: { sets: number; entries: number; qualifiedSets: number };
     blockValidation?: BlockCountStats[];
     blockForward?: BlockCountStats[];
-    blockRelations?: { market: string; side: Side; rows: {
-      key: string; count: number; state: string; source: string; samples: number; ownSamples: number;
-      pf: number | null; minPf: number; configuredFloor: number;
-    }[] }[];
-    samples?: { baseThin: number; fit: number; validation: number; recent: number; rawRequired: number; holdoutRequired: number };
+    blockRelations?: {
+      market: string;
+      side: Side;
+      rows: {
+        key: string;
+        count: number;
+        state: string;
+        source: string;
+        samples: number;
+        ownSamples: number;
+        pf: number | null;
+        minPf: number;
+        configuredFloor: number;
+      }[];
+    }[];
+    samples?: {
+      baseThin: number;
+      fit: number;
+      validation: number;
+      recent: number;
+      rawRequired: number;
+      holdoutRequired: number;
+    };
     validationStageCounts?: { base: number; main: number; real: number };
     forwardStageCounts?: { base: number; main: number; real: number };
     historyPf: number | null;
@@ -327,9 +376,27 @@ export interface SimLane {
     stressValidationPf?: number;
     execValidationTrades?: number;
     execValidationPf?: number;
-    directionalEvidence?: { side: Side; samples: number; ok?: boolean; shortPf?: number | null; historyPf: number | null; recentPf: number | null }[];
-    entryRejects?: { invalid: number; stopCost: number; targetCost: number; stopCap: number };
-    coordination?: "selected" | "lead-pf" | "family-already-selected" | "direction-overlap" | "partner-pf" | "lower-rank";
+    directionalEvidence?: {
+      side: Side;
+      samples: number;
+      ok?: boolean;
+      shortPf?: number | null;
+      historyPf: number | null;
+      recentPf: number | null;
+    }[];
+    entryRejects?: {
+      invalid: number;
+      stopCost: number;
+      targetCost: number;
+      stopCap: number;
+    };
+    coordination?:
+      | "selected"
+      | "lead-pf"
+      | "family-already-selected"
+      | "direction-overlap"
+      | "partner-pf"
+      | "lower-rank";
   };
 }
 
@@ -381,7 +448,12 @@ export interface SimGate {
 }
 
 export interface ExecReplay {
-  end?: { short: number; candidates: number; insufficient: number; belowPf: number };
+  end?: {
+    short: number;
+    candidates: number;
+    insufficient: number;
+    belowPf: number;
+  };
   shortN: number;
   shortWindows: number[];
   qualifiedLanes: number;
@@ -391,12 +463,25 @@ export interface ExecReplay {
   insufficient: number;
   belowPf: number;
   overlap: number;
-  allocation?: { duplicate: number; occupied: number; concurrent: number; notional: number };
+  allocation?: {
+    duplicate: number;
+    occupied: number;
+    concurrent: number;
+    notional: number;
+  };
 }
 
 export interface SimReport {
-  symbolCoverage?: { base: string; throughTs: number; lanes: number; qualified: number; candidates: number;
-    execInputs: number; execPassed: number; allocated: number }[];
+  symbolCoverage?: {
+    base: string;
+    throughTs: number;
+    lanes: number;
+    qualified: number;
+    candidates: number;
+    execInputs: number;
+    execPassed: number;
+    allocated: number;
+  }[];
   exec?: ExecReplay;
   intervalMin: number;
   fromTs: number;
