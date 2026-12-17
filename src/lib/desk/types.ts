@@ -276,6 +276,10 @@ export interface StagePathStats {
   exec: number;
   execThin: number;
   pf: number;
+  pfSource: "real" | "exec";
+  realPf: number;
+  execPf: number;
+  minPf: number;
   reason: string;
 }
 
@@ -460,6 +464,8 @@ export interface ExecReplay {
   incomingLanes: number;
   incoming: SimStats;
   passed: SimStats;
+  /** Deduplicated physical replay fills after ranking, exposure, and cost handling. */
+  executed?: SimStats;
   insufficient: number;
   belowPf: number;
   overlap: number;

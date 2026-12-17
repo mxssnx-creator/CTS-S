@@ -1,4 +1,4 @@
-import { liveStageEvidence } from "./progression";
+import { liveStageEvidence, rankPooledExecutionCandidates } from "./progression";
 import { BASE_LONG_NS, stageGrid } from "./stage-tree";
 import { closedMinuteHistory, nextScanBatch, syncScanQueue } from "./scan";
 import { BASE_SHORT_NS, REPLAY_EVIDENCE } from "./evidence";
@@ -1120,7 +1120,9 @@ async function consider(d: Desk, base: Base) {
       const key = executionKey(d, venue, base, signal.side, signal.kind, trail);
       const closes = exactNets(d, key, now);
       const sets = stageEvidenceOf(d, key, now);
-      const passed = sets.some((set) => set.stage === "exec" && set.eligible);
+      const eligibleExec = sets.filter((set) => set.stage === "exec" && set.eligible);
+      const passed = eligibleExec.length > 0;
+      const pooled = eligibleExec[0];
       const cooldown = (d.indicationPauseUntil.get(key) ?? 0) > now;
       if (!cooldown) d.indicationPauseUntil.delete(key);
       return {
@@ -1129,6 +1131,9 @@ async function consider(d: Desk, base: Base) {
         key,
         closes,
         passed,
+        pooledPf: pooled?.pooledPf ?? null,
+        pooledSamples: pooled?.pooledSamples ?? 0,
+        recentPriority: eligibleExec.reduce((best, set) => Math.max(best, set.priority), 0),
         cooldown,
         pause: axisPauseRemaining(d, key),
         space: openCount[signal.side] < d.settings.axisCont,
@@ -1143,7 +1148,7 @@ async function consider(d: Desk, base: Base) {
       (d.mode === "PAPER" || (venue === "bingx" && check.passed)),
   );
   const cursor = d.ideaCursor[base] ?? 0;
-  const next = ready[cursor % ready.length];
+  const next = rankPooledExecutionCandidates(ready, cursor)[0];
   if (!next) {
     const samples = checks.reduce(
       (max, row) => Math.max(max, row.closes.length),
@@ -1180,7 +1185,7 @@ async function consider(d: Desk, base: Base) {
   agent(
     d,
     "VAULT",
-    `${base} ${kind} ${trail} → ${lean} · ${checks.length} lanes evaluated`,
+    `${base} ${kind} ${trail} → ${lean} · pooled Exec PF ${next.pooledPf === null ? "—" : Number.isFinite(next.pooledPf) ? next.pooledPf.toFixed(2) : "∞"} on ${next.pooledSamples} closes · ${checks.length} lanes evaluated`,
     "run",
   );
   const axis = sequentialOnNets(

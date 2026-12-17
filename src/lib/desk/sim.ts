@@ -352,6 +352,8 @@ type EntryRejects = {
 
 interface DeskTrade {
   axisPriority?: number;
+  pooledValidationPf?: number;
+  pooledValidationSamples?: number;
   config?: string;
   entryBar: number;
   exitBar: number;
@@ -1730,6 +1732,7 @@ export function replayExecStage(
   const incoming = new Set<ClosedTrade>();
   const passed = new Set<ClosedTrade>();
   const owners = new Map<ClosedTrade, string>();
+  const ownerPriorities = new Map<ClosedTrade, number>();
   const pending = new Set<ClosedTrade>();
   const rejected = new Set<ClosedTrade>();
   const endCandidates = new Set<ClosedTrade>();
@@ -1837,11 +1840,14 @@ export function replayExecStage(
           for (const row of exec) {
             passed.add(row);
             const prior = owners.get(row);
-            if (
-              !prior ||
-              (ranking && ranking.get(child.key)! < ranking.get(prior)!)
-            )
+            const score = child.priorities.get(row) ?? 0;
+            const priorScore = ownerPriorities.get(row) ?? -Infinity;
+            if (ranking
+              ? !prior || (ranking.get(child.key) ?? Infinity) < (ranking.get(prior) ?? Infinity)
+              : !prior || score > priorScore || (score === priorScore && child.key < prior)) {
               owners.set(row, child.key);
+              ownerPriorities.set(row, score);
+            }
           }
           for (const row of child.pending) pending.add(row);
           for (const row of child.rejected) rejected.add(row);
@@ -1879,6 +1885,7 @@ export function replayExecStage(
     stageCounts,
     projections,
     owners,
+    priorities: ownerPriorities,
     evaluated,
     reached,
     shortages,
@@ -2053,10 +2060,13 @@ interface GatePick {
   score: number;
   loPf: number;
   recentPf: number;
+  pooledValidationPf?: number;
+  pooledValidationSamples?: number;
   validated?: boolean;
   evidenceRows?: ClosedTrade[];
   permittedSets?: ReadonlySet<string>;
   setOwners?: ReadonlyMap<ClosedTrade, string>;
+  setPriorities?: ReadonlyMap<ClosedTrade, number>;
 
   fit: ClosedTrade[];
   val: ClosedTrade[];
@@ -2324,7 +2334,8 @@ function round2(n: number): number {
 }
 
 function roundPf(n: number): number {
-  if (!Number.isFinite(n)) return 99;
+  if (Number.isNaN(n)) return Number.NaN;
+  if (!Number.isFinite(n)) return n > 0 ? 99 : -99;
   return Math.round(n * 100) / 100;
 }
 
@@ -2906,13 +2917,22 @@ export function allocateReplay(
   cap: number,
   ranked = false,
 ) {
+  const priorityOrder = (a?: number, b?: number) => {
+    const left = a === undefined || Number.isNaN(a) ? Number.NEGATIVE_INFINITY : a;
+    const right = b === undefined || Number.isNaN(b) ? Number.NEGATIVE_INFINITY : b;
+    return left === right ? 0 : left > right ? -1 : 1;
+  };
   const turn = (trade: DeskTrade) =>
     (trade.base + markets - (trade.entryBar % markets)) % markets;
   trades.sort(
     (a, b) =>
       a.entryBar - b.entryBar ||
       (ranked
-        ? (b.axisPriority ?? 0) - (a.axisPriority ?? 0)
+        ? priorityOrder(a.pooledValidationPf, b.pooledValidationPf) ||
+          priorityOrder(a.pooledValidationSamples, b.pooledValidationSamples) ||
+          priorityOrder(a.axisPriority, b.axisPriority) ||
+          turn(a) - turn(b) ||
+          a.lane.localeCompare(b.lane)
         : turn(a) - turn(b) || a.lane.localeCompare(b.lane)),
   );
   const open = new Map<number, DeskTrade>();
@@ -3322,7 +3342,6 @@ function* scanSim(
         undefined,
         input.auditWindows,
       );
-      const execVal = statsOf(aligned.passed, equity0, true);
       let previousReal: readonly ClosedTrade[] | undefined;
       let realVal: SimStats | undefined;
       let realStress: SimStats | null = null;
@@ -3382,11 +3401,14 @@ function* scanSim(
               ) -
               (alignment === 1 && !useExec ? 0.25 : 0)
             : -Infinity;
-        return { stage, rows, val, stress, held, reason, score };
+        return { stage, rows, val, stress, held, reason, score, pfSource: useExec ? "exec" as const : "real" as const };
       });
       const qualifiedSets = validations
         .filter((row) => row.reason === "qualified")
         .sort((a, b) => b.score - a.score);
+      const pooledExecRows = [...new Set(qualifiedSets.flatMap(({ stage }) => stage.exec))]
+        .sort((a, b) => a.exitBar - b.exitBar || a.entryBar - b.entryBar);
+      const pooledExecValidation = statsOf(pooledExecRows, equity0, true);
       const pick =
         qualifiedSets[0] ??
         validations.find((row) => row.stage.real.length) ??
@@ -3422,20 +3444,29 @@ function* scanSim(
           : undefined,
         stageValidation:
           input.keepAll && !input.auditWindows
-            ? qualifiedSets.map(({ stage, val, reason }) => ({
+            ? qualifiedSets.map(({ stage, val, reason, pfSource }) => ({
                 key: stage.key,
                 side: stage.side,
                 window: stage.window,
                 real: stage.real.length,
                 exec: stage.exec.length,
                 pf: roundPf(val.pf),
+                pfSource,
+                realPf: roundPf(statsOf(stage.real, equity0).pf),
+                execPf: roundPf(statsOf(stage.exec, equity0).pf),
+                minPf: pfSource === "exec"
+                  ? Math.max(
+                      effectiveMinPf(rule.lastPf, stage.window.short, rule.autoPf ?? false, rule.autoMargin),
+                      effectiveMinPf(rule.lastPf, endShort, rule.autoPf ?? false, rule.autoMargin),
+                    )
+                  : laneCoordinationFloor(1.25, val.trades),
                 execThin: stage.execThin,
                 reason,
               }))
             : undefined,
         entryRejects: lane.entryRejects,
-        execValidationTrades: execVal?.trades,
-        execValidationPf: execVal ? roundPf(execVal.pf) : undefined,
+        execValidationTrades: pooledExecValidation.trades,
+        execValidationPf: pooledExecValidation.trades ? roundPf(pooledExecValidation.pf) : undefined,
         stressValidationPf: pick?.stress ? roundPf(pick.stress.pf) : undefined,
         directionalEvidence,
         historyPf: directionalEvidence
@@ -3468,6 +3499,14 @@ function* scanSim(
           score: pick.score,
           loPf: pick.held,
           recentPf: raw.recentPf,
+          pooledValidationPf:
+            pooledExecValidation.trades >= 4 && !Number.isNaN(pooledExecValidation.pf)
+              ? pooledExecValidation.pf
+              : pick.val.pf,
+          pooledValidationSamples:
+            pooledExecValidation.trades >= 4
+              ? pooledExecValidation.trades
+              : pick.val.trades,
           longN: evidenceRule.history,
           shortN: rule.short ?? 0,
           lastN: evidenceRule.last,
@@ -3499,6 +3538,8 @@ function* scanSim(
           score,
           loPf: held,
           recentPf: raw.recentPf,
+          pooledValidationPf: val.pf,
+          pooledValidationSamples: val.trades,
           longN,
           shortN,
           lastN,
@@ -3596,6 +3637,8 @@ function* scanSim(
               score: 0,
               loPf: Number.NaN,
               recentPf: Number.NaN,
+              pooledValidationPf: status.execValidationPf,
+              pooledValidationSamples: status.execValidationTrades,
               longN: 0,
               shortN: rule.short ?? 0,
               lastN: 0,
@@ -3626,6 +3669,13 @@ function* scanSim(
                 real: row.real.length,
                 exec: row.exec.length,
                 pf: statsOf(row.exec, equity0).pf,
+                pfSource: "exec" as const,
+                realPf: statsOf(row.real, equity0).pf,
+                execPf: statsOf(row.exec, equity0).pf,
+                minPf: Math.max(
+                  effectiveMinPf(rule.lastPf, row.window.short, rule.autoPf ?? false, rule.autoMargin),
+                  effectiveMinPf(rule.lastPf, endShort, rule.autoPf ?? false, rule.autoMargin),
+                ),
                 execThin: row.execThin,
                 reason: "qualified",
               }))
@@ -3686,6 +3736,7 @@ function* scanSim(
         if (candidate) {
           candidate.evidenceRows = stage.passed;
           candidate.setOwners = stage.owners;
+          candidate.setPriorities = stage.priorities;
           status.forwardSignals = stage.passed.length;
         }
         const countProgress = blockProgress(
@@ -3875,6 +3926,9 @@ function* scanSim(
           net: t.net * scale,
           lane: cand.setOwners?.get(t) ?? label,
           notional: notional * scale,
+          axisPriority: cand.setPriorities?.get(t) ?? 0,
+          pooledValidationPf: cand.pooledValidationPf,
+          pooledValidationSamples: cand.pooledValidationSamples,
           config: lane.cfg.id,
         });
       }
@@ -3898,13 +3952,17 @@ function* scanSim(
     for (const [index, entries] of axisEntries) {
       const scale = volumeFor(configsByLane[index]!);
       const lane = lanes[index]!;
+      const candidate = laneBest.get(index);
+      const priorities = candidate?.setPriorities;
       for (const [trade, set] of entries)
         fwd.push({
           ...trade,
           net: trade.net * scale,
           lane: set.key,
           notional: notional * scale,
-          axisPriority: set.pf,
+          axisPriority: Math.max(priorities?.get(trade) ?? 0, set.pf),
+          pooledValidationPf: candidate?.pooledValidationPf,
+          pooledValidationSamples: candidate?.pooledValidationSamples,
           config: lane.cfg.id,
         });
     }
@@ -3921,7 +3979,7 @@ function* scanSim(
           m.bases.length,
           notional,
           input.maxConcurrent ?? 4,
-          historicalSelection,
+          historicalSelection || evidenceRule !== null,
         ));
       }
     }
@@ -4202,6 +4260,7 @@ function* scanSim(
         ).length,
         incoming: statsOf(incoming, equity0),
         passed: statsOf(passedExec, equity0),
+        executed: bookStats,
         insufficient: forwardExecLedgers.reduce(
           (total, ledger) => total + ledger.insufficient,
           0,
@@ -4366,6 +4425,7 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
     input.bases.length,
     input.notional ?? 6000,
     input.maxConcurrent ?? 4,
+    input.entryPolicy === "evidence",
   );
   const byExit = (a: ClosedTrade, b: ClosedTrade) =>
     a.exitBar - b.exitBar || a.entryBar - b.entryBar;
@@ -4425,6 +4485,7 @@ function* scanSymbols(input: SimInput): Generator<void, SimReport> {
           end: summarizeEnd(result.exec.end?.short ?? 0, endBySymbol),
           incoming: statsOf(scope.execIncoming.sort(byExit), equity),
           passed: statsOf(scope.execPassed.sort(byExit), equity),
+          executed: stats,
         }
       : undefined,
     equity: equityCurve(
