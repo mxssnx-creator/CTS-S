@@ -72,3 +72,27 @@ export function adaptiveDirection(state, profile, basket) {
   const peerMean = (total - m.recent) / (count - 1)
   return side * peerMean > 0 && side * m.recent > 1.2 * side * peerMean ? side : 0
 }
+
+// Separate range-specific entry policies. Never share an outcome across brackets.
+export const rangeProfiles = ['Micro', 'Minimal', 'Short'].flatMap((range, i) =>
+  [10, 20].map(period => ({
+    id: 'range-v1/' + range + '/' + period, family: range, range, period,
+    timeframes: [[1, 5], [1, 5, 15], [1, 15, 30]][i]
+  })))
+
+export function rangeDirection(state, profile) {
+  const { period, range, timeframes } = profile
+  const frame = state.frames?.[1]
+  const m = frame?.metrics?.[period]
+  if (!m || frame.asOf !== state.lastTimestamp + 60000) return 0
+  const side = m.trend
+  if (!side || side * m.recent <= 0) return 0
+  for (const n of timeframes.slice(1)) {
+    const f = state.frames[n], width = n * 60000
+    if (f?.asOf !== Math.floor(frame.asOf / width) * width || f.metrics?.[period]?.trend !== side) return 0
+  }
+  if (range === 'Micro') return m.activity >= .35 && m.volume >= 1 && m.expansion >= 1 ? side : 0
+  if (range === 'Minimal') return side * m.preceding < 0 && m.efficiency >= .2 ? side : 0
+  if (range === 'Short') return m.breakout === side && m.volume >= 1.15 && m.expansion >= 1.2 ? side : 0
+  return 0
+}

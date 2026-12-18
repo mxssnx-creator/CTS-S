@@ -2,15 +2,17 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { signalProfiles, observeMinute, directionFor } from './signals.mjs'
 
-import { addToBasket, adaptiveProfiles, controls, adaptiveDirection } from './adaptive.mjs'
+import { replayStages } from './progression.mjs'
+import { rangeProfiles, rangeDirection, addToBasket, adaptiveProfiles, controls, adaptiveDirection } from './adaptive.mjs'
 
 const [, , directory, output, mode, suite] = process.argv
 if (!directory || !output || !['archive', 'breadth', '48h', '72h'].includes(mode)) {
-  throw new Error('Usage: node replay.mjs <candle-directory> <result.json> <archive|breadth|48h|72h> [adaptive]')
+  throw new Error('Usage: node replay.mjs <candle-directory> <result.json> <archive|breadth|48h|72h> [adaptive|staged]')
 }
 const minute = 60_000, day = 1440 * minute
-if (suite && suite !== 'adaptive') throw Error('Unknown suite')
-const profiles = suite ? [...controls, ...adaptiveProfiles] : signalProfiles()
+const staged = suite === 'staged'
+if (suite && !staged && suite !== 'adaptive') throw Error('Unknown suite')
+const profiles = staged ? [...adaptiveProfiles, ...rangeProfiles] : suite ? [...controls, ...adaptiveProfiles] : signalProfiles()
 const ranges = [['Micro', .003, .003, 15], ['Minimal', .006, .004, 30],
   ['Short', .012, .009, 60], ['Low-Range', .004, .004, 24]]
 const costs = [0.0011, 0.0016]
@@ -119,7 +121,7 @@ for (const file of files) {
     profiles.forEach((profile, p) => {
       // Trigger on the close of the primary timeframe. The next one-minute open fills.
       if ((bar.timestamp + minute) % (profile.timeframes[0] * minute) === 0) {
-        signals[p][i] = suite ? adaptiveDirection(state, profile, peers) : directionFor(state, profile)
+        signals[p][i] = profile.range ? rangeDirection(state, profile) : suite ? adaptiveDirection(state, profile, peers) : directionFor(state, profile)
       }
     })
   })
@@ -127,6 +129,7 @@ for (const file of files) {
   const diagnostics = {}
   for (const [profileIndex, tape] of signals.entries()) {
     for (const [name, target, stop, hold] of ranges) {
+      if (profiles[profileIndex].range && profiles[profileIndex].range !== name) continue
       folds.forEach((fold, f) => {
         directionalTapes(bars, tape, target, stop, hold, fold[0]).forEach((sideTape, side) => {
           if (suite) {
@@ -139,6 +142,11 @@ for (const file of files) {
             }
           }
           costs.forEach((cost, c) => {
+            if (staged) {
+              const floor = { Micro: 1.05, Minimal: 1.08, Short: 1.12, 'Low-Range': 1.05 }[name]
+              results[[profileIndex, name, side, c, f].join('|')] = replayStages(sideTape, fold, cost, floor)
+              return
+            }
             score(sideTape, fold, cost).forEach((item, w) => {
               if (item.n) (results[[profileIndex, name, side, c, w].join('|')] ??= {})[f] = item
             })
@@ -150,4 +158,5 @@ for (const file of files) {
   entries.push({ symbol, ...(suite ? { diagnostics, triggers: signals.map(tape => tape.reduce((n, d) => n + Math.abs(d), 0)) } : {}), folds: folds.map(fold => fold.map(i => new Date(o + i * minute).toISOString())), results })
   console.log(symbol, Object.keys(results).length)
 }
-writeFileSync(output, JSON.stringify({ profiles, ranges, costs, windows, entries }))
+writeFileSync(output, JSON.stringify({ profiles, ranges, costs, ...(staged ? { suite } : { windows }), entries },
+  (_, value) => value === Infinity ? 'Infinity' : value))
